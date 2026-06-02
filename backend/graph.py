@@ -1,0 +1,326 @@
+"""Simplified Graph RAG: per-document LLM entity extraction, two-layer graph (knowledge + problems),
+cross-layer edges, merged per-group. Query with BFS traversal."""
+
+import json
+from .config import get_dirs, LLM_AVAILABLE, OPENAI_MODEL
+
+
+# ── LLM extraction prompts ───────────────────────────────────────────────────
+
+LECTURE_EXTRACT_PROMPT = """你是一个知识图谱构建助手。请仔细阅读以下讲义内容，提取所有知识点节点和它们之间的关系。
+
+输出严格 JSON 格式，不要任何额外文字：
+
+{
+  "knowledge_nodes": [
+    {
+      "id": "k_001",
+      "name": "概念/定理的简短名称（10字以内）",
+      "type": "definition|theorem|concept|method",
+      "content": "详细描述或公式（原文字句，50字以内）",
+      "section": "所在章节名",
+      "page": 页码数字
+    }
+  ],
+  "edges": [
+    {
+      "from": "k_001",
+      "to": "k_002",
+      "relation": "precedes|derives|relates|contrasts",
+      "note": "关系描述（10字以内）"
+    }
+  ]
+}
+
+规则：
+- 每条定义、定理、公式、重要概念各为一个节点。content 尽量用原文词句。
+- page 填页码（整数）。
+- 边类型：precedes=前置知识, derives=B由A推导, relates=相关概念, contrasts=易混淆。
+- 只提取有意义的知识点，忽略标题、目录、废话段落。
+- 如果讲义内容太少无法提取，返回 {"knowledge_nodes": [], "edges": []}。
+
+讲义内容：
+"""
+
+EXAM_EXTRACT_PROMPT = """你是一个题目图谱构建助手。请仔细阅读以下文档内容，提取所有题目节点，并标注每道题考察或使用了哪些知识点。
+
+输出严格 JSON 格式，不要任何额外文字：
+
+{
+  "problem_nodes": [
+    {
+      "id": "p_001",
+      "name": "题目简短名称（15字以内）",
+      "type": "homework|example|exam",
+      "content": "题目原文（保留关键数据和公式，100字以内）",
+      "solution_brief": "解法要点（30字以内）",
+      "difficulty": "easy|medium|hard",
+      "page": 页码数字,
+      "tests_knowledge": ["知识点名称1", "知识点名称2"]
+    }
+  ]
+}
+
+规则：
+- type：作业题为 homework，讲义中示范题为 example，考试原题为 exam。
+- tests_knowledge：列出这道题考察/使用的知识点名称（尽量与讲义中出现的术语一致）。
+- difficulty：easy=直接套公式，medium=需要推理，hard=综合多知识点。
+- page 填页码（整数）。
+- 如果文档中没有题目，返回 {"problem_nodes": []}。
+
+文档内容：
+"""
+
+
+# ── Per-document extraction ──────────────────────────────────────────────────
+
+async def extract_graph_for_doc(doc_id: str, filepath: str, doc_type: str,
+                                 pages: list[dict], group: str) -> dict | None:
+    """Extract graph nodes/edges from a single document using LLM. Caches per-doc result."""
+    if not LLM_AVAILABLE:
+        return None
+
+    dirs = get_dirs(group)
+    cache_path = dirs["index"] / f"{doc_id}_graph.json"
+    if cache_path.exists():
+        with open(cache_path, "r", encoding="utf-8") as f:
+            return json.load(f)
+
+    # Build context: TOC + full text (trimmed to ~30k chars for one LLM call)
+    text = "\n\n".join(f"[Page {p['page_num']}]\n{p['text']}" for p in pages)
+    text = text[:30000]
+
+    if doc_type == "lecture":
+        prompt = LECTURE_EXTRACT_PROMPT + text
+    else:
+        prompt = EXAM_EXTRACT_PROMPT + text
+
+    try:
+        from .llm import get_text_client
+        client = get_text_client()
+        resp = await client.chat.completions.create(
+            model=OPENAI_MODEL,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.2,
+        )
+        raw = resp.choices[0].message.content or ""
+        result = _parse_json(raw)
+    except Exception:
+        result = None
+
+    if result is None:
+        result = {"knowledge_nodes": [], "problem_nodes": [], "edges": []}
+
+    # Assign real IDs (prefixed with doc_id to avoid collisions)
+    k_map = {}
+    for i, node in enumerate(result.get("knowledge_nodes", [])):
+        real_id = f"k_{doc_id}_{i:03d}"
+        k_map[node["id"]] = real_id
+        node["id"] = real_id
+        node["doc_id"] = doc_id
+
+    p_map = {}
+    for i, node in enumerate(result.get("problem_nodes", [])):
+        real_id = f"p_{doc_id}_{i:03d}"
+        p_map[node["id"]] = real_id
+        node["id"] = real_id
+        node["doc_id"] = doc_id
+        # Map tests_knowledge names — these get resolved at merge time
+
+    # Map edge IDs
+    for edge in result.get("edges", []):
+        if edge["from"] in k_map:
+            edge["from"] = k_map[edge["from"]]
+        elif edge["from"] in p_map:
+            edge["from"] = p_map[edge["from"]]
+        if edge["to"] in k_map:
+            edge["to"] = k_map[edge["to"]]
+        elif edge["to"] in p_map:
+            edge["to"] = p_map[edge["to"]]
+
+    # Resolve problem→knowledge edges by name matching (best-effort, will be merged later)
+    for node in result.get("problem_nodes", []):
+        for kname in node.pop("tests_knowledge", []):
+            # Find closest knowledge node name match within the same doc
+            for kn in result.get("knowledge_nodes", []):
+                if _name_overlap(kname, kn["name"]):
+                    result.setdefault("edges", []).append({
+                        "from": node["id"],
+                        "to": kn["id"],
+                        "relation": "tests" if node["type"] == "exam" else "uses",
+                        "note": kname,
+                    })
+
+    with open(cache_path, "w", encoding="utf-8") as f:
+        json.dump(result, f, ensure_ascii=False, indent=2)
+
+    return result
+
+
+# ── Merge all per-doc graphs into group graph ────────────────────────────────
+
+def merge_graph(group: str) -> dict:
+    """Merge all per-document graph extracts into a single group graph.
+    Deduplicates knowledge nodes by name similarity."""
+    dirs = get_dirs(group)
+    index_dir = dirs["index"]
+    if not index_dir.exists():
+        return {"knowledge_nodes": {}, "problem_nodes": {}, "edges": []}
+
+    all_k = {}   # id → node
+    all_p = {}   # id → node
+    all_edges = []
+    k_name_index = {}  # normalized name → id (first occurrence wins)
+
+    for cache_file in sorted(index_dir.glob("*_graph.json")):
+        with open(cache_file, "r", encoding="utf-8") as f:
+            doc_graph = json.load(f)
+
+        # Map old IDs to possibly-merged IDs
+        id_remap = {}
+
+        for node in doc_graph.get("knowledge_nodes", []):
+            nid = node["id"]
+            norm = _normalize(node["name"])
+            if norm in k_name_index:
+                # Merge: use existing ID, skip duplicate
+                id_remap[nid] = k_name_index[norm]
+            else:
+                k_name_index[norm] = nid
+                id_remap[nid] = nid
+                all_k[nid] = node
+
+        for node in doc_graph.get("problem_nodes", []):
+            nid = node["id"]
+            all_p[nid] = node
+            id_remap[nid] = nid
+
+        for edge in doc_graph.get("edges", []):
+            remapped = {
+                "from": id_remap.get(edge["from"], edge["from"]),
+                "to": id_remap.get(edge["to"], edge["to"]),
+                "relation": edge["relation"],
+                "note": edge.get("note", ""),
+            }
+            all_edges.append(remapped)
+
+    graph = {
+        "knowledge_nodes": all_k,
+        "problem_nodes": all_p,
+        "edges": all_edges,
+    }
+    graph_path = dirs["index"].parent / "graph.json"
+    with open(graph_path, "w", encoding="utf-8") as f:
+        json.dump(graph, f, ensure_ascii=False, indent=2)
+    return graph
+
+
+# ── Query ─────────────────────────────────────────────────────────────────────
+
+def query_graph(query: str, hops: int = 1, group: str = "default") -> dict:
+    """Search graph for nodes matching query, return matched + N-hop neighbors."""
+    dirs = get_dirs(group)
+    graph_path = dirs["index"].parent / "graph.json"
+    if not graph_path.exists():
+        return {"matched": [], "neighbors": [], "hint": "图谱尚未建立，请先上传 PDF"}
+
+    with open(graph_path, "r", encoding="utf-8") as f:
+        graph = json.load(f)
+
+    all_nodes = {**graph.get("knowledge_nodes", {}), **graph.get("problem_nodes", {})}
+    edges = graph.get("edges", [])
+
+    # Match by substring in name
+    matched_ids = set()
+    matched_nodes = []
+    for nid, node in all_nodes.items():
+        if query.lower() in node["name"].lower():
+            matched_ids.add(nid)
+            matched_nodes.append(node)
+            if len(matched_nodes) >= 10:
+                break
+
+    if not matched_nodes:
+        return {"matched": [], "neighbors": [], "hint": f"图谱中未找到与 '{query}' 相关的节点"}
+
+    # Build adjacency
+    adj = {nid: [] for nid in all_nodes}
+    for edge in edges:
+        f, t = edge["from"], edge["to"]
+        if f in adj and t in all_nodes:
+            adj[f].append((t, edge))
+        if t in adj and f in all_nodes:
+            adj[t].append((f, edge))
+
+    # BFS for N hops
+    visited = set(matched_ids)
+    frontier = set(matched_ids)
+    neighbors = []
+    for _ in range(max(1, hops)):
+        next_frontier = set()
+        for nid in frontier:
+            for neighbor_id, edge in adj.get(nid, []):
+                if neighbor_id not in visited:
+                    visited.add(neighbor_id)
+                    next_frontier.add(neighbor_id)
+                    neighbors.append({
+                        "node": all_nodes[neighbor_id],
+                        "edge": edge,
+                        "source_node_id": nid,
+                    })
+        frontier = next_frontier
+        if not frontier:
+            break
+
+    return {
+        "matched": matched_nodes,
+        "neighbors": neighbors[:30],
+    }
+
+
+# ── Remove document from graph ───────────────────────────────────────────────
+
+def remove_doc_from_graph(doc_id: str, group: str) -> None:
+    dirs = get_dirs(group)
+    # Remove per-doc cache
+    cache_path = dirs["index"] / f"{doc_id}_graph.json"
+    if cache_path.exists():
+        cache_path.unlink()
+    # Rebuild merged graph
+    merge_graph(group)
+
+
+# ── Helpers ───────────────────────────────────────────────────────────────────
+
+def _parse_json(raw: str) -> dict | None:
+    """Parse LLM output, handling ```json fences and trailing commas."""
+    raw = raw.strip()
+    if raw.startswith("```"):
+        lines = raw.split("\n")
+        lines = [l for l in lines if not l.startswith("```")]
+        raw = "\n".join(lines)
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        # Try to find JSON object
+        start = raw.find("{")
+        end = raw.rfind("}") + 1
+        if start >= 0 and end > start:
+            try:
+                return json.loads(raw[start:end])
+            except json.JSONDecodeError:
+                pass
+    return None
+
+
+def _normalize(name: str) -> str:
+    """Normalize concept name for dedup."""
+    return name.lower().replace(" ", "").replace("-", "").replace("_", "").replace("(", "").replace(")", "")
+
+
+def _name_overlap(a: str, b: str) -> bool:
+    """Check if two concept names likely refer to the same thing."""
+    na, nb = _normalize(a), _normalize(b)
+    if not na or not nb:
+        return False
+    return na in nb or nb in na or (len(set(na) & set(nb)) / max(len(na), len(nb)) > 0.6)

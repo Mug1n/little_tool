@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>考试复习助手</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<!-- Toolbar -->
+<header id="toolbar">
+  <div class="toolbar-left">
+    <button id="btn-upload" title="上传PDF">上传 PDF</button>
+    <input type="file" id="file-input" accept=".pdf" hidden multiple>
+    <select id="doc-type-select">
+      <option value="lecture">讲义</option>
+      <option value="exam">试卷</option>
+    </select>
+    <span id="upload-status"></span>
+  </div>
+  <div class="toolbar-center">
+    <select id="pdf-selector"><option value="">— 选择文档 —</option></select>
+    <span id="page-info"></span>
+    <button id="btn-prev" disabled>&lt; 上页</button>
+    <input type="number" id="page-num-input" value="1" min="1" style="width:50px" disabled>
+    <button id="btn-next" disabled>下页 &gt;</button>
+  </div>
+  <div class="toolbar-right">
+    <select id="group-selector"><option value="default">default</option></select>
+    <button id="btn-new-group">+组</button>
+    <label>笔记: <input id="note-name" value="note.md" style="width:150px"></label>
+    <button id="btn-save-note">保存</button>
+    <span id="note-status"></span>
+  </div>
+</header>
+
+<!-- Three-column layout -->
+<div id="main-container">
+
+  <!-- Column 1: PDF Viewer -->
+  <div id="col-pdf" class="column">
+    <div id="pdf-toolbar">
+      <button id="btn-select-mode" class="active">划词引用</button>
+      <button id="btn-crop-mode">框选截图</button>
+      <button id="btn-zoom-out">−</button>
+      <span id="zoom-level">100%</span>
+      <button id="btn-zoom-in">+</button>
+    </div>
+    <div id="pdf-container">
+      <canvas id="pdf-canvas"></canvas>
+      <div id="pdf-loading">请上传并选择 PDF 文档</div>
+    </div>
+  </div>
+
+  <!-- Column 2: Chat Panel -->
+  <div id="col-chat" class="column">
+    <div id="chat-header">
+      <select id="chat-mode">
+        <option value="qa">问答模式</option>
+        <option value="summarize">归纳模式</option>
+        <option value="analyze">解析模式</option>
+      </select>
+      <label class="checkbox-label"><input type="checkbox" id="use-exams"> 包含往年试卷</label>
+      <button id="btn-clear-chat">清空</button>
+    </div>
+    <div id="chat-messages"></div>
+    <div id="chat-input-area">
+      <div id="citation-tags"></div>
+      <textarea id="chat-input" rows="2" placeholder="输入问题，或先在 PDF 中选中文字/区域引用到对话..."></textarea>
+      <button id="btn-send">发送</button>
+    </div>
+  </div>
+
+  <!-- Column 3: MD Editor -->
+  <div id="col-md" class="column">
+    <div id="md-toolbar">
+      <select id="md-view-mode">
+        <option value="edit">编辑</option>
+        <option value="preview">预览</option>
+        <option value="split">分屏</option>
+      </select>
+      <button id="btn-insert-screenshot">插入截图</button>
+      <button id="btn-diff">diff 确认</button>
+    </div>
+    <div id="md-content">
+      <div id="md-editor-pane">
+        <textarea id="md-editor" placeholder="# 笔记&#10;&#10;在 PDF 中选中文字 → 引用到对话 → 归纳后插入此处"></textarea>
+      </div>
+      <div id="md-preview-pane" class="hidden"></div>
+    </div>
+  </div>
+</div>
+
+<!-- Selection popup -->
+<div id="selection-popup" class="hidden">
+  <button data-action="cite">引用到对话</button>
+  <button data-action="insert">直接插入笔记</button>
+</div>
+
+<!-- Diff modal -->
+<div id="diff-modal" class="modal hidden">
+  <div class="modal-content">
+    <h3>变更确认</h3>
+    <pre id="diff-content"></pre>
+    <div class="modal-actions">
+      <button id="btn-diff-accept">确认写入</button>
+      <button id="btn-diff-reject">取消</button>
+    </div>
+  </div>
+</div>
+
+<!-- Toast -->
+<div id="toast" class="hidden"></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/marked/14.1.4/marked.min.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
