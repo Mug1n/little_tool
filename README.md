@@ -65,8 +65,9 @@ little_tool/
 ├── frontend/
 │   ├── index.html       三栏布局：PDF 阅读区 / Agent 对话面板 / MD 编辑器
 │   ├── app.js           核心逻辑：PDF.js 渲染翻页，划词引用，框选截图，SSE 流式聊天，
-│   │                    引用跳页，MD 编辑/预览/分屏，diff 确认，group 切换
-│   └── style.css        深色主题，三栏自适应，思考块折叠，完整 UI 样式
+│   │                    引用跳页，MD 编辑/预览/分屏，diff 确认，group 切换，
+│   │                    多文件上传进度面板（SSE 流式读取处理阶段）
+│   └── style.css        深色主题，三栏自适应，思考块折叠，上传进度浮层，完整 UI 样式
 ├── data/
 │   └── {group}/          按课程/科目分区，各自独立
 │       ├── pdfs/          上传的 PDF 文件

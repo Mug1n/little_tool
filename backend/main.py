@@ -84,54 +84,70 @@ async def upload_pdf(
     if len(content) > MAX_UPLOAD_MB * 1024 * 1024:
         raise HTTPException(413, f"File exceeds {MAX_UPLOAD_MB}MB limit")
 
-    doc_id = uuid.uuid4().hex[:12]
-    dirs = ensure_dirs(group)
-    dest = dirs["pdf"] / f"{doc_id}.pdf"
-    with open(dest, "wb") as f:
-        f.write(content)
+    filename = file.filename
 
-    manifest = _load_manifest(group)
-    manifest["documents"][doc_id] = {
-        "id": doc_id,
-        "filename": file.filename,
-        "type": doc_type,
-        "uploaded_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "size_bytes": len(content),
-        "file_path": str(dest),
-    }
-    _save_manifest(group, manifest)
+    async def _stream():
+        def evt(data):
+            return f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
 
-    pages = extract_text_from_pdf(str(dest))
-    toc = build_toc_map(str(dest), pages, doc_id, dirs["index"])
+        yield evt({"step": "uploading", "filename": filename})
 
-    # Graph extraction (per-document LLM call)
-    graph_status = "skipped"
-    graph_summary = None
-    if LLM_AVAILABLE:
-        try:
-            doc_graph = await extract_graph_for_doc(doc_id, str(dest), doc_type, pages, group)
-            if doc_graph:
-                merged = merge_graph(group)
-                k_count = len(merged.get("knowledge_nodes", {}))
-                p_count = len(merged.get("problem_nodes", {}))
-                e_count = len(merged.get("edges", []))
-                graph_summary = f"知识节点:{k_count} 题目节点:{p_count} 边:{e_count}"
-                graph_status = "done"
-        except Exception:
-            graph_status = "failed"
+        doc_id = uuid.uuid4().hex[:12]
+        dirs = ensure_dirs(group)
+        dest = dirs["pdf"] / f"{doc_id}.pdf"
+        with open(dest, "wb") as f:
+            f.write(content)
 
-    return {
-        "id": doc_id,
-        "filename": file.filename,
-        "type": doc_type,
-        "group": group,
-        "pages": len(pages),
-        "total_chars": sum(p["char_count"] for p in pages),
-        "has_toc": len(toc.get("toc", [])) > 0,
-        "needs_vl": toc.get("needs_vl", False),
-        "graph_status": graph_status,
-        "graph_summary": graph_summary,
-    }
+        manifest = _load_manifest(group)
+        manifest["documents"][doc_id] = {
+            "id": doc_id,
+            "filename": filename,
+            "type": doc_type,
+            "uploaded_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "size_bytes": len(content),
+            "file_path": str(dest),
+        }
+        _save_manifest(group, manifest)
+
+        yield evt({"step": "extracting", "filename": filename})
+        pages = extract_text_from_pdf(str(dest))
+
+        yield evt({"step": "indexing", "filename": filename})
+        toc = build_toc_map(str(dest), pages, doc_id, dirs["index"])
+
+        graph_status = "skipped"
+        graph_summary = None
+        if LLM_AVAILABLE:
+            yield evt({"step": "graph", "filename": filename})
+            try:
+                doc_graph = await extract_graph_for_doc(
+                    doc_id, str(dest), doc_type, pages, group
+                )
+                if doc_graph:
+                    merged = merge_graph(group)
+                    k_count = len(merged.get("knowledge_nodes", {}))
+                    p_count = len(merged.get("problem_nodes", {}))
+                    e_count = len(merged.get("edges", []))
+                    graph_summary = f"知识节点:{k_count} 题目节点:{p_count} 边:{e_count}"
+                    graph_status = "done"
+            except Exception:
+                graph_status = "failed"
+
+        yield evt({
+            "step": "done",
+            "id": doc_id,
+            "filename": filename,
+            "type": doc_type,
+            "group": group,
+            "pages": len(pages),
+            "total_chars": sum(p["char_count"] for p in pages),
+            "has_toc": len(toc.get("toc", [])) > 0,
+            "needs_vl": toc.get("needs_vl", False),
+            "graph_status": graph_status,
+            "graph_summary": graph_summary,
+        })
+
+    return StreamingResponse(_stream(), media_type="text/event-stream")
 
 
 # ── Document list ─────────────────────────────────────────────────────────────

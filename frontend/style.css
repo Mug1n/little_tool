@@ -38,6 +38,53 @@ body {
 .toolbar-center { flex:1; justify-content: center; }
 #upload-status, #note-status { color: var(--text2); font-size: 12px; }
 
+/* Upload progress panel */
+.toolbar-left { position: relative; }
+#upload-progress-panel {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  z-index: 100;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 8px 12px;
+  min-width: 280px;
+  max-height: 200px;
+  overflow-y: auto;
+  box-shadow: 0 4px 12px rgba(0,0,0,0.4);
+}
+#upload-progress-header {
+  font-size: 12px;
+  color: var(--text2);
+  margin-bottom: 6px;
+}
+#upload-progress-list {
+  list-style: none;
+  font-size: 12px;
+}
+#upload-progress-list li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 0;
+  border-bottom: 1px solid var(--border);
+}
+#upload-progress-list li:last-child { border-bottom: none; }
+#upload-progress-list .up-name {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#upload-progress-list .up-status {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--text2);
+}
+#upload-progress-list .up-status.done { color: var(--good); }
+#upload-progress-list .up-status.fail { color: var(--warn); }
+
 button, select, input {
   background: var(--surface2);
   color: var(--text);

@@ -1,5 +1,21 @@
 # 版本历史
 
+## v0.4.0 (2026-06-05)
+
+### 新增
+- **多文件上传进度显示**：上传多个 PDF 时弹出浮动进度面板，逐文件显示处理阶段（上传→提取文本→构建索引→图谱抽取→完成）
+- 后端 `/api/upload` 改为 SSE 流式响应，实时推送每个处理步骤
+- 前端使用 `fetch` + `ReadableStream` 解析 SSE 事件流
+- 全部文件处理完毕后自动收起面板、刷新文档列表
+
+### 变更
+- `backend/main.py` — upload_pdf 端点改为 StreamingResponse（text/event-stream），分步 yield 进度事件
+- `frontend/index.html` — 新增上传进度面板容器（#upload-progress-panel）
+- `frontend/app.js` — 重写上传逻辑，新增 SSE 流读取、进度面板渲染函数
+- `frontend/style.css` — 新增进度面板浮层样式
+
+---
+
 ## v0.3.0 (2026-06-02)
 
 ### 新增

@@ -160,24 +160,101 @@ dom.pageNumInput.addEventListener('keydown', (e) => {
 
 // ── Upload ───────────────────────────────────────────────────────────────────
 $('#btn-upload').addEventListener('click', () => $('#file-input').click());
-$('#file-input').addEventListener('change', async () => {
-  const files = $('#file-input').files;
-  const type = $('#doc-type-select').value;
-  for (const file of files) {
-    const status = $('#upload-status');
-    status.textContent = `上传中: ${file.name}...`;
-    const fd = new FormData();
-    fd.append('file', file);
-    fd.append('doc_type', type);
-    try {
-      const r = await fetch(`${API}/api/upload?group=${encodeURIComponent(state.group)}`, { method: 'POST', body: fd });
-      const result = await r.json();
-      status.textContent = `√ ${result.filename} (${result.pages}页)${result.graph_summary ? ' | 图谱: ' + result.graph_summary : ''}`;
-      await loadDocumentList();
-    } catch (e) {
-      status.textContent = `× ${file.name} 上传失败`;
+
+const STEP_LABELS = {
+  uploading: '上传中…',
+  extracting: '提取文本…',
+  indexing: '构建索引…',
+  graph: '提取图谱…',
+  done: '完成',
+};
+
+function showUploadPanel(files) {
+  const panel = $('#upload-progress-panel');
+  const list = $('#upload-progress-list');
+  const count = $('#upload-progress-count');
+  list.innerHTML = '';
+  for (const f of files) {
+    const li = document.createElement('li');
+    li.dataset.name = f.name;
+    li.innerHTML = `<span class="up-name">${f.name}</span><span class="up-status">等待</span>`;
+    list.appendChild(li);
+  }
+  count.textContent = `(0/${files.length})`;
+  panel.classList.remove('hidden');
+}
+
+function updateUploadItem(filename, step) {
+  const li = document.querySelector(`#upload-progress-list li[data-name="${CSS.escape(filename)}"]`);
+  if (!li) return;
+  const statusEl = li.querySelector('.up-status');
+  statusEl.textContent = STEP_LABELS[step] || step;
+  statusEl.className = 'up-status' + (step === 'done' ? ' done' : '');
+}
+
+function markUploadFailed(filename) {
+  const li = document.querySelector(`#upload-progress-list li[data-name="${CSS.escape(filename)}"]`);
+  if (!li) return;
+  const statusEl = li.querySelector('.up-status');
+  statusEl.textContent = '失败';
+  statusEl.className = 'up-status fail';
+}
+
+function updateUploadCount(done, total) {
+  $('#upload-progress-count').textContent = `(${done}/${total})`;
+}
+
+function hideUploadPanel() {
+  setTimeout(() => $('#upload-progress-panel').classList.add('hidden'), 3000);
+}
+
+async function uploadOneFile(file, type) {
+  const fd = new FormData();
+  fd.append('file', file);
+  fd.append('doc_type', type);
+  const r = await fetch(
+    `${API}/api/upload?group=${encodeURIComponent(state.group)}`,
+    { method: 'POST', body: fd }
+  );
+  const reader = r.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = '';
+  let result = null;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += decoder.decode(value, { stream: true });
+    const lines = buf.split('\n');
+    buf = lines.pop();
+    for (const line of lines) {
+      if (!line.startsWith('data: ')) continue;
+      const data = JSON.parse(line.slice(6));
+      updateUploadItem(file.name, data.step);
+      if (data.step === 'done') result = data;
     }
   }
+  return result;
+}
+
+$('#file-input').addEventListener('change', async () => {
+  const files = Array.from($('#file-input').files);
+  if (!files.length) return;
+  const type = $('#doc-type-select').value;
+  showUploadPanel(files);
+  let doneCount = 0;
+  for (const file of files) {
+    try {
+      updateUploadItem(file.name, 'uploading');
+      await uploadOneFile(file, type);
+      doneCount++;
+    } catch (e) {
+      markUploadFailed(file.name);
+    }
+    updateUploadCount(doneCount, files.length);
+  }
+  $('#upload-status').textContent = `${doneCount}/${files.length} 文件处理完成`;
+  await loadDocumentList();
+  hideUploadPanel();
   $('#file-input').value = '';
 });
 
