@@ -278,6 +278,44 @@ def query_graph(query: str, hops: int = 1, group: str = "default") -> dict:
     }
 
 
+# ── Graph summary for system prompt ──────────────────────────────────────────
+
+def get_graph_summary(group: str, top_n: int = 10) -> dict:
+    """Return a compact summary: node counts + top-N highest-degree knowledge nodes."""
+    dirs = get_dirs(group)
+    graph_path = dirs["index"].parent / "graph.json"
+    if not graph_path.exists():
+        return {"exists": False}
+
+    with open(graph_path, "r", encoding="utf-8") as f:
+        graph = json.load(f)
+
+    k_nodes = graph.get("knowledge_nodes", {})
+    p_nodes = graph.get("problem_nodes", {})
+    edges = graph.get("edges", [])
+
+    if not k_nodes and not p_nodes:
+        return {"exists": False}
+
+    # Count degree per knowledge node
+    degree: dict[str, int] = {nid: 0 for nid in k_nodes}
+    for edge in edges:
+        for nid in (edge.get("from"), edge.get("to")):
+            if nid in degree:
+                degree[nid] += 1
+
+    top_nodes = sorted(degree.items(), key=lambda x: -x[1])[:top_n]
+    top_names = [k_nodes[nid]["name"] for nid, _ in top_nodes if nid in k_nodes]
+
+    return {
+        "exists": True,
+        "knowledge_count": len(k_nodes),
+        "problem_count": len(p_nodes),
+        "edge_count": len(edges),
+        "top_knowledge": top_names,
+    }
+
+
 # ── Remove document from graph ───────────────────────────────────────────────
 
 def remove_doc_from_graph(doc_id: str, group: str) -> None:

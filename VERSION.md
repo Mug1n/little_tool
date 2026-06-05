@@ -1,5 +1,19 @@
 # 版本历史
 
+## v0.6.0 (2026-06-05)
+
+### 变更
+- **对话响应速度优化**：精简 system prompt、减少工具调用轮次
+- 试卷不再全文注入 system prompt，改为 agent 用 `search()` 按需检索
+- L0 地图改为紧凑格式（文档名+页数+顶层章节标题，去掉 snippet）
+- 知识图谱摘要（节点数、高频知识点）预注入 system prompt，简单图谱问题无需调工具
+- 移除 `get_map` 工具（system prompt 已常驻紧凑地图，减少一轮 round-trip）
+- `search` 工具描述更新，明确同时搜讲义和试卷
+- `chat_stream` 签名变更：移除 `exam_contexts` 参数，新增 `use_exams` 标志
+- `backend/graph.py` 新增 `get_graph_summary()` 函数
+
+---
+
 ## v0.5.0 (2026-06-05)
 
 ### 新增

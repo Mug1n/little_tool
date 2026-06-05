@@ -260,17 +260,14 @@ async def chat(
     group: str = Query(DEFAULT_GROUP),
 ):
     from .llm import chat_stream
-    from .indexer import get_exam_texts
 
     body = await request.json()
     messages = body.get("messages", [])
     mode = body.get("mode", "qa")
     use_exams = body.get("use_exams", False)
 
-    exam_contexts = get_exam_texts(group) if use_exams else []
-
     return StreamingResponse(
-        chat_stream(messages, exam_contexts, mode, group),
+        chat_stream(messages, mode, group, use_exams),
         media_type="text/event-stream",
     )
 
