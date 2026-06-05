@@ -171,6 +171,7 @@ const STEP_LABELS = {
 };
 
 function showUploadPanel(files) {
+  clearTimeout(_hideTimer);
   const panel = $('#upload-progress-panel');
   const list = $('#upload-progress-list');
   const count = $('#upload-progress-count');
@@ -205,11 +206,15 @@ function updateUploadCount(done, total) {
   $('#upload-progress-count').textContent = `(${done}/${total})`;
 }
 
+let _hideTimer = null;
+
 function hideUploadPanel() {
-  setTimeout(() => $('#upload-progress-panel').classList.add('hidden'), 3000);
+  clearTimeout(_hideTimer);
+  _hideTimer = setTimeout(() => $('#upload-progress-panel').classList.add('hidden'), 3000);
 }
 
 $('#upload-progress-close').addEventListener('click', () => {
+  clearTimeout(_hideTimer);
   $('#upload-progress-panel').classList.add('hidden');
 });
 
