@@ -1,5 +1,26 @@
 # 版本历史
 
+## v0.5.0 (2026-06-05)
+
+### 新增
+- **OCR 文字识别**：上传图片型 PDF（PPT 导出）时自动触发 OCR，基于 PyMuPDF 渲染 + RapidOCR（ONNX Runtime），中文识别效果好
+- **VL 视觉分析工具**：`view_page_image` agent 工具实际调用 VL 模型分析页面内容，支持图表/公式/复杂排版理解
+- **OCR 缓存**：结果缓存到 `index/{doc_id}_ocr.json`，避免重复识别
+- **上传面板关闭按钮**：进度面板右上角新增 × 按钮
+
+### 变更
+- `backend/ocr.py` — 新建，OCR 核心模块（PDF→图片渲染 + RapidOCR + 缓存）
+- `backend/pdf_utils.py` — 新增 `extract_text_with_ocr()`；修正 `needs_vl` 逻辑（`or` → `and`）
+- `backend/indexer.py` — `read_pages`/`search_keyword`/`get_exam_texts` 全部支持 OCR fallback
+- `backend/main.py` — 上传流程集成 OCR 步骤 + SSE `ocr` 事件 + `ocr_used` 字段
+- `backend/llm.py` — `view_page_image` 改为实际调用 VL 模型；`vision_analyze` 支持 base64 输入
+- `frontend/index.html` — 上传面板新增关闭按钮
+- `frontend/app.js` — 新增 `ocr` 步骤标签 + 关闭按钮事件
+- `frontend/style.css` — 关闭按钮样式
+- `requirements.txt` — 新增 `PyMuPDF>=1.25.0`、`rapidocr-onnxruntime>=1.2.0`
+
+---
+
 ## v0.4.0 (2026-06-05)
 
 ### 新增

@@ -112,6 +112,14 @@ async def upload_pdf(
         yield evt({"step": "extracting", "filename": filename})
         pages = extract_text_from_pdf(str(dest))
 
+        total_chars = sum(p["char_count"] for p in pages)
+        ocr_used = False
+        if total_chars == 0:
+            yield evt({"step": "ocr", "filename": filename})
+            from .ocr import ocr_pdf
+            pages = ocr_pdf(str(dest), dirs["index"], doc_id)
+            ocr_used = True
+
         yield evt({"step": "indexing", "filename": filename})
         toc = build_toc_map(str(dest), pages, doc_id, dirs["index"])
 
@@ -143,6 +151,7 @@ async def upload_pdf(
             "total_chars": sum(p["char_count"] for p in pages),
             "has_toc": len(toc.get("toc", [])) > 0,
             "needs_vl": toc.get("needs_vl", False),
+            "ocr_used": ocr_used,
             "graph_status": graph_status,
             "graph_summary": graph_summary,
         })

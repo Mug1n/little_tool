@@ -58,21 +58,22 @@ little_tool/
 ├── backend/
 │   ├── main.py          FastAPI 应用，8 个 API 端点，CORS，manifest 管理
 │   ├── config.py        配置加载 (.env)，目录函数化 (get_dirs/ensure_dirs/list_groups)，数据迁移
-│   ├── llm.py           OpenAI SDK 封装，SSE 流式对话，Agent 工具循环 (5 个 tool)，VL 图像分析
-│   ├── indexer.py       渐进式检索：L0 地图 / L1 章节钻取 / L2 邻接扩展 / keyword search / 试卷全量载入
-│   ├── pdf_utils.py     pypdf 文本抽取，三级 TOC 回退（书签→启发式→VL），TOC 片段生成
+│   ├── llm.py           OpenAI SDK 封装，SSE 流式对话，Agent 工具循环 (5 个 tool)，VL 视觉分析
+│   ├── indexer.py       渐进式检索：L0 地图 / L1 章节钻取 / L2 邻接扩展 / keyword search / 试卷全量载入，OCR fallback
+│   ├── pdf_utils.py     pypdf 文本抽取 + OCR fallback，三级 TOC 回退（书签→启发式→VL），TOC 片段生成
+│   ├── ocr.py           OCR 核心模块：PyMuPDF 渲染 PDF→图片，RapidOCR（ONNX）识别文字，JSON 缓存
 │   └── graph.py         轻量 Graph RAG：逐文档 LLM 实体抽取，两层图谱（知识+题目）合并，BFS 查询
 ├── frontend/
 │   ├── index.html       三栏布局：PDF 阅读区 / Agent 对话面板 / MD 编辑器
 │   ├── app.js           核心逻辑：PDF.js 渲染翻页，划词引用，框选截图，SSE 流式聊天，
 │   │                    引用跳页，MD 编辑/预览/分屏，diff 确认，group 切换，
-│   │                    多文件上传进度面板（SSE 流式读取处理阶段）
+│   │                    多文件上传进度面板（SSE 流式读取处理阶段，可关闭）
 │   └── style.css        深色主题，三栏自适应，思考块折叠，上传进度浮层，完整 UI 样式
 ├── data/
 │   └── {group}/          按课程/科目分区，各自独立
 │       ├── pdfs/          上传的 PDF 文件
 │       ├── notes/         笔记 .md 文件 + .backup/ 备份 + assets/ 截图
-│       ├── index/         索引缓存 (*.json, *_graph.json)
+│       ├── index/         索引缓存 (*.json, *_graph.json, *_ocr.json)
 │       ├── manifest.json  文档清单 (ID↔文件名)
 │       └── graph.json     合并后的知识图谱
 ├── requirements.txt

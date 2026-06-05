@@ -76,7 +76,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "view_page_image",
-            "description": "获取某页的渲染图片URL，用于视觉模型查看图表/公式。仅当文本提取无结果或需要看图时调用。",
+            "description": "用视觉模型分析PDF某一页的内容，返回详细文字描述。用于理解图表、公式、复杂排版，或当文本提取结果不佳时使用。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -266,13 +266,30 @@ async def chat_stream(
                     group,
                 ), ensure_ascii=False)
             elif fn_name == "view_page_image":
-                # Return a marker for the frontend to handle
-                result = json.dumps({
-                    "type": "page_image",
-                    "doc_id": fn_args.get("doc_id", ""),
-                    "page": fn_args.get("page", 1),
-                    "url": f"/api/pdf/{fn_args.get('doc_id', '')}#page={fn_args.get('page', 1)}",
-                })
+                doc_id_val = fn_args.get("doc_id", "")
+                page_val = fn_args.get("page", 1)
+                from .indexer import _load_manifest
+                manifest = _load_manifest(group)
+                if doc_id_val in manifest["documents"]:
+                    filepath = manifest["documents"][doc_id_val]["file_path"]
+                    from .ocr import render_page_to_base64
+                    b64_url = render_page_to_base64(filepath, page_val)
+                    if b64_url:
+                        vl_result = await vision_analyze(
+                            [b64_url],
+                            "请详细描述这一页的内容，提取所有文字、公式、图表信息。用中文回答。",
+                            group=group,
+                        )
+                        result = json.dumps({
+                            "type": "page_analysis",
+                            "doc_id": doc_id_val,
+                            "page": page_val,
+                            "analysis": vl_result,
+                        }, ensure_ascii=False)
+                    else:
+                        result = json.dumps({"error": "无法渲染页面图片"})
+                else:
+                    result = json.dumps({"error": f"文档 {doc_id_val} 不存在"})
 
             full_messages.append({
                 "role": "tool",
@@ -291,7 +308,10 @@ async def vision_analyze(image_paths: list[str], prompt: str, group: str = "defa
     client = get_vl_client()
     content = [{"type": "text", "text": prompt}]
     for path in image_paths:
-        b64_url = encode_image(path, group)
+        if path.startswith("data:"):
+            b64_url = path
+        else:
+            b64_url = encode_image(path, group)
         if b64_url:
             content.append({"type": "image_url", "image_url": {"url": b64_url}})
 

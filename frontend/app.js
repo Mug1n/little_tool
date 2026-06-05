@@ -164,6 +164,7 @@ $('#btn-upload').addEventListener('click', () => $('#file-input').click());
 const STEP_LABELS = {
   uploading: '上传中…',
   extracting: '提取文本…',
+  ocr: 'OCR 识别中…',
   indexing: '构建索引…',
   graph: '提取图谱…',
   done: '完成',
@@ -207,6 +208,10 @@ function updateUploadCount(done, total) {
 function hideUploadPanel() {
   setTimeout(() => $('#upload-progress-panel').classList.add('hidden'), 3000);
 }
+
+$('#upload-progress-close').addEventListener('click', () => {
+  $('#upload-progress-panel').classList.add('hidden');
+});
 
 async function uploadOneFile(file, type) {
   const fd = new FormData();

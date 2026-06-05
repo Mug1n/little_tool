@@ -3,7 +3,7 @@
 import json
 from pathlib import Path
 from .config import get_dirs
-from .pdf_utils import extract_text_from_pdf
+from .pdf_utils import extract_text_from_pdf, extract_text_with_ocr
 
 
 def _load_manifest(group: str) -> dict:
@@ -49,7 +49,7 @@ def read_pages(doc_id: str, page_start: int, page_end: int | None = None,
     filepath = manifest["documents"][doc_id]["file_path"]
     if not Path(filepath).exists():
         return f"[Error: PDF file missing for {doc_id}]"
-    pages = extract_text_from_pdf(filepath)
+    pages = extract_text_with_ocr(filepath, get_dirs(group)["index"], doc_id)
     total = len(pages)
     if page_end is None:
         page_end = page_start
@@ -77,7 +77,7 @@ def get_exam_texts(group: str) -> list[dict]:
         filepath = info["file_path"]
         if not Path(filepath).exists():
             continue
-        pages = extract_text_from_pdf(filepath)
+        pages = extract_text_with_ocr(filepath, get_dirs(group)["index"], doc_id)
         full_text = "\n\n".join(f"[Page {p['page_num']}]\n{p['text']}" for p in pages)
         exams.append({
             "doc_id": doc_id,
@@ -97,7 +97,7 @@ def search_keyword(query: str, group: str = "default") -> list[dict]:
         filepath = info["file_path"]
         if not Path(filepath).exists():
             continue
-        pages = extract_text_from_pdf(filepath)
+        pages = extract_text_with_ocr(filepath, get_dirs(group)["index"], doc_id)
         for p in pages:
             idx = p["text"].find(query)
             if idx >= 0:

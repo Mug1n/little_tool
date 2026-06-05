@@ -88,6 +88,16 @@ def _enrich_toc_with_snippets(toc: list[dict], pages: list[dict]) -> list[dict]:
     return enriched
 
 
+def extract_text_with_ocr(filepath: str, cache_dir: Path, doc_id: str) -> list[dict]:
+    """Extract text per page, falling back to OCR if pypdf returns all empty."""
+    pages = extract_text_from_pdf(filepath)
+    total_chars = sum(p["char_count"] for p in pages)
+    if total_chars == 0:
+        from .ocr import ocr_pdf
+        pages = ocr_pdf(filepath, cache_dir, doc_id)
+    return pages
+
+
 def build_toc_map(filepath: str, pages: list[dict], cache_key: str, index_dir: Path) -> dict:
     """Build L0 map (TOC) for a PDF, with 3-level fallback. Caches to index dir."""
     cache_path = index_dir / f"{cache_key}.json"
@@ -106,7 +116,7 @@ def build_toc_map(filepath: str, pages: list[dict], cache_key: str, index_dir: P
     toc = _enrich_toc_with_snippets(toc or [], pages)
 
     pages_meta = [{"num": p["page_num"], "chars": p["char_count"]} for p in pages]
-    needs_vl = not toc or all(p["chars"] == 0 for p in pages)
+    needs_vl = not toc and all(p["chars"] == 0 for p in pages)
 
     map_data = {
         "source": filepath,
