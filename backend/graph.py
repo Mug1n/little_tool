@@ -230,11 +230,14 @@ def query_graph(query: str, hops: int = 1, group: str = "default") -> dict:
     all_nodes = {**graph.get("knowledge_nodes", {}), **graph.get("problem_nodes", {})}
     edges = graph.get("edges", [])
 
-    # Match by substring in name
+    # Match by substring in name, content, and section
     matched_ids = set()
     matched_nodes = []
+    q = query.lower()
     for nid, node in all_nodes.items():
-        if query.lower() in node["name"].lower():
+        if (q in node.get("name", "").lower()
+            or q in node.get("content", "").lower()
+            or q in node.get("section", "").lower()):
             matched_ids.add(nid)
             matched_nodes.append(node)
             if len(matched_nodes) >= 10:
