@@ -10,6 +10,9 @@ def extract_text_from_pdf(filepath: str) -> list[dict]:
     pages = []
     for i, page in enumerate(reader.pages):
         text = page.extract_text() or ""
+        # Sanitize: PDF text may contain lone surrogates (e.g. \ud835 from math symbols)
+        # which crash UTF-8 / JSON encoding later.
+        text = text.encode("utf-8", errors="replace").decode("utf-8")
         pages.append({"page_num": i + 1, "text": text, "char_count": len(text)})
     return pages
 
@@ -81,6 +84,8 @@ def _enrich_toc_with_snippets(toc: list[dict], pages: list[dict]) -> list[dict]:
                 page_text = p["text"]
                 break
         snippet = page_text[:200].replace("\n", " ").strip() if page_text else ""
+        # Sanitize: page text may contain surrogates that crash json.dump later
+        snippet = snippet.encode("utf-8", errors="replace").decode("utf-8")
         enriched.append({
             **entry,
             "text_snippet": snippet,
@@ -102,8 +107,11 @@ def build_toc_map(filepath: str, pages: list[dict], cache_key: str, index_dir: P
     """Build L0 map (TOC) for a PDF, with 3-level fallback. Caches to index dir."""
     cache_path = index_dir / f"{cache_key}.json"
     if cache_path.exists():
-        with open(cache_path, "r", encoding="utf-8") as f:
-            return json.load(f)
+        try:
+            with open(cache_path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            cache_path.unlink()
 
     # Level 1: PDF bookmarks
     toc = extract_outlines_from_pdf(filepath)
@@ -116,7 +124,7 @@ def build_toc_map(filepath: str, pages: list[dict], cache_key: str, index_dir: P
     toc = _enrich_toc_with_snippets(toc or [], pages)
 
     pages_meta = [{"num": p["page_num"], "chars": p["char_count"]} for p in pages]
-    needs_vl = not toc and all(p["chars"] == 0 for p in pages)
+    needs_vl = not toc and all(p["chars"] == 0 for p in pages_meta)
 
     map_data = {
         "source": filepath,

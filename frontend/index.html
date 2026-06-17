@@ -15,6 +15,8 @@
     <input type="file" id="file-input" accept=".pdf" hidden multiple>
     <select id="doc-type-select">
       <option value="lecture">讲义</option>
+      <option value="material">资料</option>
+      <option value="homework">作业题</option>
       <option value="exam">试卷</option>
     </select>
     <span id="upload-status"></span>
@@ -29,11 +31,15 @@
     <button id="btn-prev" disabled>&lt; 上页</button>
     <input type="number" id="page-num-input" value="1" min="1" style="width:50px" disabled>
     <button id="btn-next" disabled>下页 &gt;</button>
+    <button id="btn-graph-repair" title="修复图谱">🔧 图谱</button>
   </div>
   <div class="toolbar-right">
     <select id="group-selector"><option value="default">default</option></select>
     <button id="btn-new-group">+组</button>
-    <label>笔记: <input id="note-name" value="note.md" style="width:150px"></label>
+    <select id="note-selector" style="width:140px"></select>
+    <button id="btn-new-note" title="新建笔记">+</button>
+    <button id="btn-rename-note" title="重命名">✏</button>
+    <button id="btn-delete-note" title="删除">🗑</button>
     <button id="btn-save-note">保存</button>
     <span id="note-status"></span>
   </div>
@@ -52,7 +58,9 @@
       <button id="btn-zoom-in">+</button>
     </div>
     <div id="pdf-container">
+      <div class="page-nav-zone page-nav-prev disabled" id="nav-prev-zone"></div>
       <canvas id="pdf-canvas"></canvas>
+      <div class="page-nav-zone page-nav-next disabled" id="nav-next-zone"></div>
       <div id="pdf-loading">请上传并选择 PDF 文档</div>
     </div>
   </div>
@@ -62,8 +70,7 @@
     <div id="chat-header">
       <select id="chat-mode">
         <option value="qa">问答模式</option>
-        <option value="summarize">归纳模式</option>
-        <option value="analyze">解析模式</option>
+        <option value="edit">编辑模式</option>
       </select>
       <label class="checkbox-label"><input type="checkbox" id="use-exams"> 包含往年试卷</label>
       <button id="btn-clear-chat">清空</button>
@@ -110,6 +117,25 @@
     <div class="modal-actions">
       <button id="btn-diff-accept">确认写入</button>
       <button id="btn-diff-reject">取消</button>
+    </div>
+  </div>
+</div>
+
+<!-- Graph repair modal -->
+<div id="graph-repair-modal" class="modal hidden">
+  <div class="modal-content modal-wide">
+    <h3>图谱修复</h3>
+    <div id="graph-repair-toolbar">
+      <button id="btn-graph-select-all">全选</button>
+      <button id="btn-graph-deselect-all">取消全选</button>
+      <button id="btn-graph-select-issues">选中异常</button>
+      <span id="graph-repair-summary"></span>
+    </div>
+    <div id="graph-repair-list"></div>
+    <div id="graph-repair-progress" class="hidden"></div>
+    <div class="modal-actions">
+      <button id="btn-graph-rebuild">重新构建选中图谱</button>
+      <button id="btn-graph-close">关闭</button>
     </div>
   </div>
 </div>

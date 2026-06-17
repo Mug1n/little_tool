@@ -20,6 +20,10 @@ from .graph import extract_graph_for_doc, merge_graph, query_graph
 
 app = FastAPI(title="Study Assistant")
 
+
+def _sse(data: dict) -> str:
+    return f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -182,6 +186,19 @@ def serve_pdf(doc_id: str, group: str = Query(DEFAULT_GROUP)):
 
 # ── Notes ─────────────────────────────────────────────────────────────────────
 
+@app.get("/api/notes")
+def list_notes(group: str = Query(DEFAULT_GROUP)):
+    dirs = get_dirs(group)
+    notes_dir = dirs["notes"]
+    if not notes_dir.exists():
+        return {"notes": []}
+    notes = []
+    for f in sorted(notes_dir.rglob("*.md")):
+        rel = f.relative_to(notes_dir)
+        notes.append(str(rel).replace("\\", "/"))
+    return {"notes": notes}
+
+
 @app.get("/api/notes/{name:path}")
 def read_note(name: str, group: str = Query(DEFAULT_GROUP)):
     dirs = get_dirs(group)
@@ -220,6 +237,45 @@ async def write_note(name: str, body: NoteWriteRequest, group: str = Query(DEFAU
     return {"ok": True, "path": str(note_path)}
 
 
+@app.delete("/api/notes/{name:path}")
+def delete_note(name: str, group: str = Query(DEFAULT_GROUP)):
+    dirs = get_dirs(group)
+    note_path = (dirs["notes"] / name).resolve()
+    if not str(note_path).startswith(str(dirs["notes"].resolve())):
+        raise HTTPException(403, "Path traversal denied")
+    if not note_path.exists():
+        raise HTTPException(404, "Note not found")
+    backup_name = f"{name.replace('/', '_')}.{int(time.time())}.bak"
+    shutil.copy2(note_path, dirs["backup"] / backup_name)
+    note_path.unlink()
+    return {"ok": True}
+
+
+class NoteRenameRequest(BaseModel):
+    new_name: str
+
+
+@app.patch("/api/notes/{name:path}")
+def rename_note(name: str, body: NoteRenameRequest, group: str = Query(DEFAULT_GROUP)):
+    dirs = get_dirs(group)
+    notes_dir = dirs["notes"].resolve()
+    old_path = (dirs["notes"] / name).resolve()
+    if not str(old_path).startswith(str(notes_dir)):
+        raise HTTPException(403, "Path traversal denied")
+    if not old_path.exists():
+        raise HTTPException(404, "Note not found")
+    new_path = (dirs["notes"] / body.new_name).resolve()
+    if not str(new_path).startswith(str(notes_dir)):
+        raise HTTPException(403, "Path traversal denied")
+    if new_path.exists():
+        raise HTTPException(409, "Target already exists")
+    new_path.parent.mkdir(parents=True, exist_ok=True)
+    backup_name = f"{name.replace('/', '_')}.{int(time.time())}.bak"
+    shutil.copy2(old_path, dirs["backup"] / backup_name)
+    old_path.rename(new_path)
+    return {"ok": True, "path": str(new_path)}
+
+
 # ── Assets ────────────────────────────────────────────────────────────────────
 
 @app.post("/api/assets")
@@ -232,6 +288,17 @@ async def upload_asset(file: UploadFile = File(...), group: str = Query(DEFAULT_
     with open(dest, "wb") as f:
         f.write(content)
     return {"ok": True, "path": f"assets/{asset_name}", "group": group}
+
+
+@app.get("/api/assets/{name}")
+def serve_asset(name: str, group: str = Query(DEFAULT_GROUP)):
+    dirs = get_dirs(group)
+    asset_path = (dirs["assets"] / name).resolve()
+    if not str(asset_path).startswith(str(dirs["assets"].resolve())):
+        raise HTTPException(403, "Path traversal denied")
+    if not asset_path.exists():
+        raise HTTPException(404, "Asset not found")
+    return FileResponse(asset_path)
 
 
 # ── Graph ────────────────────────────────────────────────────────────────────
@@ -252,6 +319,128 @@ def api_graph_stats(group: str = Query(DEFAULT_GROUP)):
     }
 
 
+@app.get("/api/graph/status")
+def api_graph_status(group: str = Query(DEFAULT_GROUP)):
+    """Return per-document graph status for the repair panel."""
+    manifest = _load_manifest(group)
+    dirs = get_dirs(group)
+    docs = []
+    for doc_id, info in manifest["documents"].items():
+        graph_path = dirs["index"] / f"{doc_id}_graph.json"
+        status = "missing"
+        kn = pn = ed = 0
+        if graph_path.exists():
+            try:
+                with open(graph_path, "r", encoding="utf-8") as f:
+                    g = json.load(f)
+                kn = len(g.get("knowledge_nodes", []))
+                pn = len(g.get("problem_nodes", []))
+                ed = len(g.get("edges", []))
+                status = "ok" if (kn + pn) > 0 else "empty"
+            except Exception:
+                status = "error"
+        docs.append({
+            "doc_id": doc_id,
+            "filename": info["filename"],
+            "type": info.get("type", "lecture"),
+            "status": status,
+            "knowledge_nodes": kn,
+            "problem_nodes": pn,
+            "edges": ed,
+        })
+    return {"documents": docs, "group": group}
+
+
+@app.post("/api/graph/rebuild")
+async def api_graph_rebuild(request: Request, group: str = Query(DEFAULT_GROUP)):
+    """Rebuild graph for selected documents, then re-merge."""
+    from .pdf_utils import extract_text_from_pdf, build_toc_map
+
+    body = await request.json()
+    doc_ids = body.get("doc_ids", [])
+    if not doc_ids:
+        raise HTTPException(400, "No doc_ids provided")
+
+    manifest = _load_manifest(group)
+    dirs = get_dirs(group)
+    results = []
+
+    async def _stream():
+        for doc_id in doc_ids:
+            if doc_id not in manifest["documents"]:
+                yield _sse({"doc_id": doc_id, "step": "error", "error": "Document not found"})
+                continue
+
+            info = manifest["documents"][doc_id]
+            filepath = info["file_path"]
+            if not Path(filepath).exists():
+                yield _sse({"doc_id": doc_id, "step": "error", "error": "PDF file missing"})
+                continue
+
+            # Delete old graph cache
+            cache_path = dirs["index"] / f"{doc_id}_graph.json"
+            if cache_path.exists():
+                cache_path.unlink()
+
+            yield _sse({"doc_id": doc_id, "filename": info["filename"], "step": "extracting"})
+
+            # Re-extract pages
+            try:
+                pages = extract_text_from_pdf(str(Path(filepath)))
+                total_chars = sum(p["char_count"] for p in pages)
+                if total_chars == 0:
+                    from .ocr import ocr_pdf
+                    pages = ocr_pdf(str(Path(filepath)), dirs["index"], doc_id)
+            except Exception as e:
+                yield _sse({"doc_id": doc_id, "step": "error", "error": f"Extract failed: {e}"})
+                continue
+
+            # Rebuild toc (update cache)
+            try:
+                build_toc_map(str(Path(filepath)), pages, doc_id, dirs["index"])
+            except Exception:
+                pass  # toc rebuild is best-effort
+
+            # Re-extract graph
+            if not LLM_AVAILABLE:
+                yield _sse({"doc_id": doc_id, "step": "error", "error": "LLM not available"})
+                continue
+
+            yield _sse({"doc_id": doc_id, "filename": info["filename"], "step": "graph"})
+            try:
+                doc_graph = await extract_graph_for_doc(
+                    doc_id, str(Path(filepath)), info.get("type", "lecture"), pages, group
+                )
+                kn = len(doc_graph.get("knowledge_nodes", [])) if doc_graph else 0
+                pn = len(doc_graph.get("problem_nodes", [])) if doc_graph else 0
+                ed = len(doc_graph.get("edges", [])) if doc_graph else 0
+                yield _sse({
+                    "doc_id": doc_id,
+                    "filename": info["filename"],
+                    "step": "done",
+                    "knowledge_nodes": kn,
+                    "problem_nodes": pn,
+                    "edges": ed,
+                })
+            except Exception as e:
+                yield _sse({"doc_id": doc_id, "step": "error", "error": f"Graph extraction failed: {e}"})
+
+        # Merge all graphs
+        yield _sse({"step": "merging"})
+        merged = merge_graph(group)
+        k_count = len(merged.get("knowledge_nodes", {}))
+        p_count = len(merged.get("problem_nodes", {}))
+        e_count = len(merged.get("edges", []))
+        yield _sse({
+            "step": "merge_done",
+            "knowledge_nodes": k_count,
+            "problem_nodes": p_count,
+            "edges": e_count,
+        })
+
+    return StreamingResponse(_stream(), media_type="text/event-stream")
+
+
 # ── Chat ─────────────────────────────────────────────────────────────────────
 
 @app.post("/api/chat")
@@ -265,9 +454,21 @@ async def chat(
     messages = body.get("messages", [])
     mode = body.get("mode", "qa")
     use_exams = body.get("use_exams", False)
+    note = body.get("note", "")
+    note_name = body.get("note_name", "")
+    cursor_pos = body.get("cursor_pos", 0)
+
+    async def safe_stream():
+        try:
+            async for chunk in chat_stream(messages, mode, group, use_exams, note, note_name, cursor_pos):
+                yield chunk
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            yield f"data: {json.dumps({'type': 'error', 'content': f'{e}'})}\n\n"
 
     return StreamingResponse(
-        chat_stream(messages, mode, group, use_exams),
+        safe_stream(),
         media_type="text/event-stream",
     )
 

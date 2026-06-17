@@ -2,7 +2,15 @@
 cross-layer edges, merged per-group. Query with BFS traversal."""
 
 import json
+import sys
+import traceback
 from .config import get_dirs, LLM_AVAILABLE, OPENAI_MODEL
+
+try:
+    import jieba
+    _has_jieba = True
+except ImportError:
+    _has_jieba = False
 
 
 # ── LLM extraction prompts ───────────────────────────────────────────────────
@@ -86,30 +94,76 @@ async def extract_graph_for_doc(doc_id: str, filepath: str, doc_type: str,
         with open(cache_path, "r", encoding="utf-8") as f:
             return json.load(f)
 
-    # Build context: TOC + full text (trimmed to ~30k chars for one LLM call)
-    text = "\n\n".join(f"[Page {p['page_num']}]\n{p['text']}" for p in pages)
-    text = text[:30000]
+    # Build page-tagged text, chunk if too long for one LLM call
+    CHUNK_SIZE = 20000
+    OVERLAP = 1000
+    raw_text = "\n\n".join(f"[Page {p['page_num']}]\n{p['text']}" for p in pages)
+    # Sanitize: PDF text may contain lone surrogates (e.g. \ud835 from math symbols)
+    # which crash the JSON encoder later. Replace them with the U+FFFD replacement char.
+    text = raw_text.encode("utf-8", errors="replace").decode("utf-8")
+    knowledge_types = ("lecture", "material")   # types that extract knowledge nodes
+    base_prompt = LECTURE_EXTRACT_PROMPT if doc_type in knowledge_types else EXAM_EXTRACT_PROMPT
 
-    if doc_type == "lecture":
-        prompt = LECTURE_EXTRACT_PROMPT + text
+    from .llm import get_text_client
+    client = get_text_client()
+
+    async def _extract_chunk(chunk_text: str, label: str = "") -> dict:
+        prompt = base_prompt + chunk_text
+        try:
+            resp = await client.chat.completions.create(
+                model=OPENAI_MODEL,
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0.2,
+            )
+            raw = resp.choices[0].message.content or ""
+            parsed = _parse_json(raw)
+            if parsed is None:
+                print(f"\n[图谱提取] JSON 解析失败，原始响应前500字符: {raw[:500]}", file=sys.stderr, flush=True)
+                return {"knowledge_nodes": [], "problem_nodes": [], "edges": []}
+            return parsed
+        except Exception as e:
+            print(f"\n[图谱提取] LLM 调用失败: {e}", file=sys.stderr, flush=True)
+            traceback.print_exc(file=sys.stderr)
+            sys.stderr.flush()
+            return {"knowledge_nodes": [], "problem_nodes": [], "edges": []}
+
+    if len(text) <= CHUNK_SIZE:
+        result = await _extract_chunk(text)
     else:
-        prompt = EXAM_EXTRACT_PROMPT + text
+        # Split into overlapping chunks, max 3 chunks
+        chunks = []
+        pos = 0
+        while pos < len(text) and len(chunks) < 3:
+            chunk = text[pos:pos + CHUNK_SIZE]
+            chunks.append(chunk)
+            pos += CHUNK_SIZE - OVERLAP
 
-    try:
-        from .llm import get_text_client
-        client = get_text_client()
-        resp = await client.chat.completions.create(
-            model=OPENAI_MODEL,
-            messages=[{"role": "user", "content": prompt}],
-            temperature=0.2,
-        )
-        raw = resp.choices[0].message.content or ""
-        result = _parse_json(raw)
-    except Exception:
-        result = None
+        partials = []
+        for i, chunk in enumerate(chunks):
+            partial = await _extract_chunk(chunk, f"chunk_{i}")
+            partials.append(partial)
 
-    if result is None:
+        # Merge: dedup knowledge nodes by name, edge dedup by from/to/relation
         result = {"knowledge_nodes": [], "problem_nodes": [], "edges": []}
+        seen_k = set()
+        seen_p = set()
+        seen_e = set()
+        for partial in partials:
+            for node in partial.get("knowledge_nodes", []):
+                key = node.get("name", "").strip().lower()
+                if key and key not in seen_k:
+                    seen_k.add(key)
+                    result["knowledge_nodes"].append(node)
+            for node in partial.get("problem_nodes", []):
+                key = node.get("name", "").strip().lower()
+                if key and key not in seen_p:
+                    seen_p.add(key)
+                    result["problem_nodes"].append(node)
+            for edge in partial.get("edges", []):
+                key = (edge.get("from", ""), edge.get("to", ""), edge.get("relation", ""))
+                if key not in seen_e and edge.get("from") and edge.get("to"):
+                    seen_e.add(key)
+                    result["edges"].append(edge)
 
     # Assign real IDs (prefixed with doc_id to avoid collisions)
     k_map = {}
@@ -230,21 +284,39 @@ def query_graph(query: str, hops: int = 1, group: str = "default") -> dict:
     all_nodes = {**graph.get("knowledge_nodes", {}), **graph.get("problem_nodes", {})}
     edges = graph.get("edges", [])
 
-    # Match by substring in name, content, and section
+    # Token-level matching in name, content, and section
+    if _has_jieba:
+        tokens = [w for w in jieba.cut(query) if len(w) >= 2]
+    else:
+        tokens = [query]
+    if not tokens:
+        tokens = [query]
+
+    scored = []
+    for nid, node in all_nodes.items():
+        search_text = f"{node.get('name','')} {node.get('content','')} {node.get('section','')}".lower()
+        score = 0
+        for t in tokens:
+            if t.lower() in search_text:
+                score += 1
+        if score > 0:
+            scored.append((score, nid, node))
+
+    scored.sort(key=lambda x: x[0], reverse=True)
     matched_ids = set()
     matched_nodes = []
-    q = query.lower()
-    for nid, node in all_nodes.items():
-        if (q in node.get("name", "").lower()
-            or q in node.get("content", "").lower()
-            or q in node.get("section", "").lower()):
-            matched_ids.add(nid)
-            matched_nodes.append(node)
-            if len(matched_nodes) >= 10:
-                break
+    top_unmatched = []
+    for score, nid, node in scored[:10]:
+        matched_ids.add(nid)
+        matched_nodes.append(node)
+    for score, nid, node in scored[10:20]:
+        top_unmatched.append(node.get("name", ""))
 
     if not matched_nodes:
-        return {"matched": [], "neighbors": [], "hint": f"图谱中未找到与 '{query}' 相关的节点"}
+        hint = f"图谱中未找到与 '{query}' 相关的节点"
+        if top_unmatched:
+            hint += f"。相近节点：{', '.join(top_unmatched[:5])}"
+        return {"matched": [], "neighbors": [], "hint": hint}
 
     # Build adjacency
     adj = {nid: [] for nid in all_nodes}

@@ -10,7 +10,7 @@ const state = {
   currentPage: 1,
   totalPages: 0,
   scale: 1.5,
-  mode: 'qa',         // 'qa' | 'summarize' | 'analyze'
+  mode: 'qa',         // 'qa' | 'edit'
   pdfMode: 'select',   // 'select' | 'crop'
   citations: [],       // [{docId, filename, page, text, imagePath?}]
   currentDocId: null,
@@ -21,6 +21,8 @@ const state = {
   cropStart: null,
   cropEnd: null,
   isCropping: false,
+  screenshotCache: [],  // [{path, url, timestamp}]
+  screenshotDropdown: null,
 };
 
 // ── DOM refs ─────────────────────────────────────────────────────────────────
@@ -43,8 +45,10 @@ const dom = {
   mdPreview: $('#md-preview-pane'),
   mdContent: $('#md-content'),
   mdViewMode: $('#md-view-mode'),
-  noteName: $('#note-name'),
+  noteSelector: $('#note-selector'),
   selectionPopup: $('#selection-popup'),
+  navPrevZone: $('#nav-prev-zone'),
+  navNextZone: $('#nav-next-zone'),
   diffModal: $('#diff-modal'),
   diffContent: $('#diff-content'),
   toast: $('#toast'),
@@ -81,7 +85,8 @@ async function loadDocumentList() {
     data.documents.forEach(d => {
       const opt = document.createElement('option');
       opt.value = d.id;
-      opt.textContent = `[${d.type === 'exam' ? '试卷' : '讲义'}] ${d.filename}`;
+      const typeLabels = { lecture: '讲义', material: '资料', homework: '作业题', exam: '试卷' };
+      opt.textContent = `[${typeLabels[d.type] || d.type}] ${d.filename}`;
       opt.dataset.type = d.type;
       opt.dataset.filename = d.filename;
       sel.appendChild(opt);
@@ -133,6 +138,8 @@ async function loadPdfPage(docId, pageNum) {
     dom.pageNumInput.value = pageNum;
     dom.pageInfo.textContent = `${pageNum} / ${state.totalPages}`;
     dom.pdfLoading.style.display = 'none';
+    dom.pdfContainer.setAttribute('data-loaded', 'true');
+    updateNavZones();
   } catch (e) {
     console.error('PDF render error', e);
     dom.pdfLoading.textContent = 'PDF 加载失败';
@@ -157,6 +164,52 @@ dom.pageNumInput.addEventListener('keydown', (e) => {
     }
   }
 });
+
+// ── Page nav zones (click left/right) ────────────────────────────────────────
+function updateNavZones() {
+  dom.navPrevZone.classList.toggle('disabled', state.currentPage <= 1);
+  dom.navNextZone.classList.toggle('disabled', state.currentPage >= state.totalPages);
+}
+
+dom.navPrevZone.addEventListener('click', (e) => {
+  e.stopPropagation();
+  if (state.currentPage > 1) {
+    loadPdfPage(state.currentDocId, state.currentPage - 1);
+  }
+});
+dom.navNextZone.addEventListener('click', (e) => {
+  e.stopPropagation();
+  if (state.currentPage < state.totalPages) {
+    loadPdfPage(state.currentDocId, state.currentPage + 1);
+  }
+});
+
+// ── Wheel page flip ─────────────────────────────────────────────────────────
+let wheelTimer = null;
+dom.pdfContainer.addEventListener('wheel', (e) => {
+  if (!state.currentDocId || !state.totalPages) return;
+  const c = dom.pdfContainer;
+  const atTop = c.scrollTop <= 0;
+  const atBottom = c.scrollTop + c.clientHeight >= c.scrollHeight - 2;
+
+  // Only flip when at scroll boundary (or page not scrollable)
+  const scrollable = c.scrollHeight > c.clientHeight + 4;
+  if (scrollable && !atTop && !atBottom) return;
+
+  if (wheelTimer) return;
+  const delta = e.deltaY;
+  if (delta > 0 && state.currentPage < state.totalPages) {
+    e.preventDefault();
+    loadPdfPage(state.currentDocId, state.currentPage + 1);
+    c.scrollTop = 0;
+    wheelTimer = setTimeout(() => { wheelTimer = null; }, 300);
+  } else if (delta < 0 && state.currentPage > 1) {
+    e.preventDefault();
+    loadPdfPage(state.currentDocId, state.currentPage - 1);
+    c.scrollTop = 0;
+    wheelTimer = setTimeout(() => { wheelTimer = null; }, 300);
+  }
+}, { passive: false });
 
 // ── Upload ───────────────────────────────────────────────────────────────────
 $('#btn-upload').addEventListener('click', () => $('#file-input').click());
@@ -479,6 +532,8 @@ async function sendMessage() {
   bubble._content = '';
 
   try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 300000); // 5min timeout
     const r = await fetch(`${API}/api/chat?group=${encodeURIComponent(state.group)}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -486,8 +541,13 @@ async function sendMessage() {
         messages: state.chatMessages,
         mode,
         use_exams: useExams,
+        note: dom.mdEditor.value,
+        note_name: state.notePath,
+        cursor_pos: dom.mdEditor.selectionStart,
       }),
+      signal: ctrl.signal,
     });
+    clearTimeout(timer);
 
     const reader = r.body.getReader();
     const decoder = new TextDecoder();
@@ -513,7 +573,20 @@ async function sendMessage() {
             renderChatBubbleContent(bubble, bubble._content, bubble._reasoning);
             dom.chatMessages.parentElement?.scrollTo(0, dom.chatMessages.scrollHeight);
           } else if (data.type === 'tool_call') {
-            addChatBubble('system', `🔧 调用工具: ${data.name}(${JSON.stringify(data.args)})`);
+            bubble._lastTool = addChatBubble('system', `🔧 调用工具: ${data.name}(${JSON.stringify(data.args)})`);
+          } else if (data.type === 'tool_result') {
+            if (bubble._lastTool) {
+              const status = data.ok ? '✓' : '✗';
+              const color = data.ok ? 'var(--accent)' : 'var(--warn)';
+              bubble._lastTool.innerHTML = bubble._lastTool.innerHTML.replace('🔧', `<span style="color:${color}">${status}</span>`);
+            }
+          } else if (data.type === 'note_update') {
+            dom.mdEditor.value = data.content;
+            if (dom.mdViewMode.value !== 'edit') {
+              renderMarkdownToPreview(data.content);
+            }
+          } else if (data.type === 'heartbeat') {
+            // Server still working, do nothing
           } else if (data.type === 'done') {
             state.chatMessages.push({ role: 'assistant', content: bubble._content });
           }
@@ -521,7 +594,8 @@ async function sendMessage() {
       }
     }
   } catch (e) {
-    bubble.innerHTML = `<span style="color:var(--warn)">请求失败: ${e.message}</span>`;
+    const msg = e.name === 'AbortError' ? '请求超时，请重试' : `请求失败: ${e.message}`;
+    bubble.innerHTML = `<span style="color:var(--warn)">${msg}</span>`;
   }
 }
 
@@ -584,6 +658,20 @@ function escAttr(s) {
   return s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
+function rewriteAssetUrls(html) {
+  return html.replace(
+    /(<img\b[^>]*\bsrc=")(assets\/[^"]+)(")/gi,
+    (_, prefix, path, suffix) => {
+      const filename = path.replace(/^assets\//, '');
+      return `${prefix}${API}/api/assets/${encodeURIComponent(filename)}?group=${encodeURIComponent(state.group)}${suffix}`;
+    }
+  );
+}
+
+function renderMarkdownToPreview(mdText) {
+  dom.mdPreview.innerHTML = rewriteAssetUrls(marked.parse(mdText));
+}
+
 function findDocByFilename(filename) {
   const opts = dom.pdfSelector.options;
   for (const opt of opts) {
@@ -619,8 +707,63 @@ async function loadNote() {
   }
 }
 
-$('#note-name').addEventListener('change', () => {
-  state.notePath = $('#note-name').value;
+dom.noteSelector.addEventListener('change', () => {
+  state.notePath = dom.noteSelector.value;
+  loadNote();
+});
+
+async function loadNoteList() {
+  try {
+    const r = await fetch(`${API}/api/notes?group=${encodeURIComponent(state.group)}`);
+    const data = await r.json();
+    const sel = dom.noteSelector;
+    sel.innerHTML = '';
+    data.notes.forEach(n => {
+      const opt = document.createElement('option');
+      opt.value = n;
+      opt.textContent = n;
+      sel.appendChild(opt);
+    });
+    if (data.notes.includes(state.notePath)) {
+      sel.value = state.notePath;
+    } else if (data.notes.length > 0) {
+      state.notePath = data.notes[0];
+      sel.value = state.notePath;
+    }
+  } catch (e) {
+    console.error('Load note list failed', e);
+  }
+}
+
+$('#btn-new-note').addEventListener('click', async () => {
+  const name = prompt('笔记文件名:', 'note.md');
+  if (!name) return;
+  state.notePath = name.endsWith('.md') ? name : name + '.md';
+  dom.mdEditor.value = '';
+  await saveNote();
+  await loadNoteList();
+  dom.noteSelector.value = state.notePath;
+});
+
+$('#btn-rename-note').addEventListener('click', async () => {
+  const newName = prompt('新文件名:', state.notePath);
+  if (!newName || newName === state.notePath) return;
+  const finalName = newName.endsWith('.md') ? newName : newName + '.md';
+  await fetch(`${API}/api/notes/${state.notePath}?group=${encodeURIComponent(state.group)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ new_name: finalName }),
+  });
+  state.notePath = finalName;
+  await loadNoteList();
+  dom.noteSelector.value = state.notePath;
+});
+
+$('#btn-delete-note').addEventListener('click', async () => {
+  if (!confirm(`确定删除 ${state.notePath}？`)) return;
+  await fetch(`${API}/api/notes/${state.notePath}?group=${encodeURIComponent(state.group)}`, { method: 'DELETE' });
+  dom.mdEditor.value = '';
+  await loadNoteList();
   loadNote();
 });
 
@@ -655,19 +798,19 @@ dom.mdViewMode.addEventListener('change', () => {
     dom.mdEditor.closest('#md-editor-pane').style.flex = '0';
     dom.mdEditor.closest('#md-editor-pane').style.display = 'none';
     dom.mdPreview.classList.remove('hidden');
-    dom.mdPreview.innerHTML = marked.parse(dom.mdEditor.value);
+    renderMarkdownToPreview(dom.mdEditor.value);
   } else if (mode === 'split') {
     dom.mdContent.classList.add('split');
     dom.mdEditor.closest('#md-editor-pane').style.display = '';
     dom.mdPreview.classList.remove('hidden');
-    dom.mdPreview.innerHTML = marked.parse(dom.mdEditor.value);
+    renderMarkdownToPreview(dom.mdEditor.value);
   }
 });
 
 // Live preview update in split mode
 dom.mdEditor.addEventListener('input', () => {
   if (dom.mdViewMode.value !== 'edit') {
-    dom.mdPreview.innerHTML = marked.parse(dom.mdEditor.value);
+    renderMarkdownToPreview(dom.mdEditor.value);
   }
 });
 
@@ -680,29 +823,161 @@ function insertIntoEditor(text) {
   ta.selectionStart = ta.selectionEnd = start + text.length;
   ta.focus();
   if (dom.mdViewMode.value !== 'edit') {
-    dom.mdPreview.innerHTML = marked.parse(ta.value);
+    renderMarkdownToPreview(ta.value);
   }
 }
 
-// ── Screenshot insert ────────────────────────────────────────────────────────
-$('#btn-insert-screenshot').addEventListener('click', async () => {
-  // Create a hidden file input for pasting screenshots
-  const input = document.createElement('input');
-  input.type = 'file';
-  input.accept = 'image/*';
-  input.addEventListener('change', async () => {
-    const file = input.files[0];
-    if (!file) return;
-    const fd = new FormData();
-    fd.append('file', file);
-    const r = await fetch(`${API}/api/assets?group=${encodeURIComponent(state.group)}`, { method: 'POST', body: fd });
-    const result = await r.json();
-    if (result.ok) {
-      insertIntoEditor(`\n![](${result.path})\n`);
-      toast('截图已插入');
+// ── Screenshot cache & insert ────────────────────────────────────────────────
+const MAX_SCREENSHOT_CACHE = 20;
+
+async function uploadScreenshot(blob) {
+  const fd = new FormData();
+  fd.append('file', blob, 'screenshot.png');
+  const r = await fetch(`${API}/api/assets?group=${encodeURIComponent(state.group)}`, { method: 'POST', body: fd });
+  const result = await r.json();
+  if (!result.ok) throw new Error('Upload failed');
+  const url = `${API}/api/assets/${encodeURIComponent(result.path.replace('assets/', ''))}?group=${encodeURIComponent(state.group)}`;
+  const entry = { path: result.path, url, timestamp: Date.now() };
+  state.screenshotCache.unshift(entry);
+  if (state.screenshotCache.length > MAX_SCREENSHOT_CACHE) state.screenshotCache.pop();
+  return entry;
+}
+
+async function insertScreenshotFromBlob(blob) {
+  try {
+    const entry = await uploadScreenshot(blob);
+    insertIntoEditor(`\n![](${entry.path})\n`);
+    toast('截图已插入');
+  } catch (e) {
+    toast('截图上传失败');
+  }
+}
+
+// Clipboard paste handler — intercept image pastes anywhere on the page
+document.addEventListener('paste', (e) => {
+  const items = e.clipboardData?.items;
+  if (!items) return;
+  for (const item of items) {
+    if (item.type.startsWith('image/')) {
+      e.preventDefault();
+      insertScreenshotFromBlob(item.getAsFile());
+      return;
+    }
+  }
+});
+
+// Click-outside handler for screenshot dropdown
+document.addEventListener('click', (e) => {
+  if (state.screenshotDropdown && !state.screenshotDropdown.contains(e.target) && e.target !== $('#btn-insert-screenshot')) {
+    state.screenshotDropdown.remove();
+    state.screenshotDropdown = null;
+  }
+});
+
+function closeScreenshotDropdown() {
+  if (state.screenshotDropdown) {
+    state.screenshotDropdown.remove();
+    state.screenshotDropdown = null;
+  }
+}
+
+function buildScreenshotDropdown() {
+  closeScreenshotDropdown();
+  const dd = document.createElement('div');
+  dd.className = 'screenshot-dropdown';
+
+  // Option 1: Paste from clipboard
+  const pasteBtn = document.createElement('button');
+  pasteBtn.className = 'screenshot-dropdown-item screenshot-paste-btn';
+  pasteBtn.textContent = '📋 从剪贴板粘贴';
+  pasteBtn.addEventListener('click', async () => {
+    closeScreenshotDropdown();
+    try {
+      const items = await navigator.clipboard.read();
+      for (const item of items) {
+        for (const type of item.types) {
+          if (type.startsWith('image/')) {
+            const blob = await item.getType(type);
+            await insertScreenshotFromBlob(blob);
+            return;
+          }
+        }
+      }
+      toast('剪贴板中无图片');
+    } catch {
+      toast('无法读取剪贴板，请直接在编辑器中 Ctrl+V 粘贴截图');
     }
   });
-  input.click();
+  dd.appendChild(pasteBtn);
+
+  // Option 2: Recent screenshots from cache
+  if (state.screenshotCache.length > 0) {
+    const sep = document.createElement('div');
+    sep.className = 'screenshot-dropdown-sep';
+    sep.textContent = '最近截图';
+    dd.appendChild(sep);
+
+    const grid = document.createElement('div');
+    grid.className = 'screenshot-cache-grid';
+    state.screenshotCache.slice(0, 8).forEach((entry) => {
+      const item = document.createElement('div');
+      item.className = 'screenshot-cache-item';
+      item.title = entry.path;
+      const img = document.createElement('img');
+      img.src = entry.url;
+      img.alt = 'screenshot';
+      item.appendChild(img);
+      item.addEventListener('click', () => {
+        closeScreenshotDropdown();
+        insertIntoEditor(`\n![](${entry.path})\n`);
+        toast('截图已插入');
+      });
+      grid.appendChild(item);
+    });
+    dd.appendChild(grid);
+  }
+
+  // Option 3: Choose file
+  const fileBtn = document.createElement('button');
+  fileBtn.className = 'screenshot-dropdown-item screenshot-file-btn';
+  fileBtn.textContent = '📁 选择文件...';
+  fileBtn.addEventListener('click', () => {
+    closeScreenshotDropdown();
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = 'image/*';
+    input.addEventListener('change', async () => {
+      const file = input.files[0];
+      if (!file) return;
+      try {
+        const entry = await uploadScreenshot(file);
+        insertIntoEditor(`\n![](${entry.path})\n`);
+        toast('截图已插入');
+      } catch {
+        toast('截图上传失败');
+      }
+    });
+    input.click();
+  });
+  dd.appendChild(fileBtn);
+
+  return dd;
+}
+
+$('#btn-insert-screenshot').addEventListener('click', (e) => {
+  e.stopPropagation();
+  if (state.screenshotDropdown) {
+    closeScreenshotDropdown();
+    return;
+  }
+  const dd = buildScreenshotDropdown();
+  state.screenshotDropdown = dd;
+  document.body.appendChild(dd);
+
+  // Position below the button
+  const btnRect = $('#btn-insert-screenshot').getBoundingClientRect();
+  dd.style.top = (btnRect.bottom + 4) + 'px';
+  dd.style.left = btnRect.left + 'px';
 });
 
 // ── Diff ─────────────────────────────────────────────────────────────────────
@@ -788,7 +1063,7 @@ document.getElementById('group-selector').addEventListener('change', () => {
   state.currentDocId = null;
   state.pdfDoc = null;
   loadDocumentList();
-  loadNote();
+  loadNoteList().then(() => loadNote());
   toast(`已切换到 ${state.group}`);
 });
 
@@ -801,18 +1076,165 @@ $('#btn-new-group').addEventListener('click', async () => {
     document.getElementById('group-selector').value = name.trim();
     state.group = name.trim();
     loadDocumentList();
-    loadNote();
+    loadNoteList().then(() => loadNote());
     toast(`已创建并切换到 ${name.trim()}`);
   } catch (e) {
     toast('创建失败');
   }
 });
 
+// ── Graph Repair ─────────────────────────────────────────────────────────────
+
+const STATUS_LABELS = {
+  ok: '正常', empty: '空图谱', missing: '缺失', error: '损坏',
+};
+
+$('#btn-graph-repair').addEventListener('click', async () => {
+  $('#graph-repair-modal').classList.remove('hidden');
+  await loadGraphStatus();
+});
+
+$('#btn-graph-close').addEventListener('click', () => {
+  $('#graph-repair-modal').classList.add('hidden');
+});
+
+$('#graph-repair-modal').addEventListener('click', (e) => {
+  if (e.target === $('#graph-repair-modal')) {
+    $('#graph-repair-modal').classList.add('hidden');
+  }
+});
+
+async function loadGraphStatus() {
+  const list = $('#graph-repair-list');
+  list.innerHTML = '<em>加载中...</em>';
+  try {
+    const r = await fetch(`${API}/api/graph/status?group=${encodeURIComponent(state.group)}`);
+    const data = await r.json();
+    if (!data.documents) {
+      list.innerHTML = `<em style="color:var(--warn)">服务器返回异常: ${JSON.stringify(data)}</em>`;
+      return;
+    }
+    let ok = 0, issues = 0;
+    list.innerHTML = data.documents.map(d => {
+      const isIssue = d.status !== 'ok';
+      if (isIssue) issues++; else ok++;
+      return `<label class="graph-doc-item ${isIssue ? 'has-issue' : ''}">
+        <input type="checkbox" value="${d.doc_id}" ${isIssue ? 'checked' : ''}>
+        <span class="graph-doc-status status-${d.status}">${STATUS_LABELS[d.status] || d.status}</span>
+        <span class="graph-doc-type">[${({lecture:'讲义',material:'资料',homework:'作业题',exam:'试卷'})[d.type] || d.type}]</span>
+        <span class="graph-doc-name">${d.filename}</span>
+        <span class="graph-doc-stats">K:${d.knowledge_nodes} P:${d.problem_nodes} E:${d.edges}</span>
+      </label>`;
+    }).join('');
+    $('#graph-repair-summary').textContent = `共 ${data.documents.length} 个文档，${ok} 正常，${issues} 异常`;
+  } catch (e) {
+    list.innerHTML = `<em style="color:var(--warn)">加载失败: ${e.message}</em>`;
+  }
+}
+
+$('#btn-graph-select-all').addEventListener('click', () => {
+  $('#graph-repair-list').querySelectorAll('input[type="checkbox"]').forEach(cb => cb.checked = true);
+});
+$('#btn-graph-deselect-all').addEventListener('click', () => {
+  $('#graph-repair-list').querySelectorAll('input[type="checkbox"]').forEach(cb => cb.checked = false);
+});
+$('#btn-graph-select-issues').addEventListener('click', () => {
+  $('#graph-repair-list').querySelectorAll('input[type="checkbox"]').forEach(cb => {
+    cb.checked = cb.closest('.has-issue') !== null;
+  });
+});
+
+$('#btn-graph-rebuild').addEventListener('click', async () => {
+  const checked = $('#graph-repair-list').querySelectorAll('input[type="checkbox"]:checked');
+  const docIds = Array.from(checked).map(cb => cb.value);
+  if (!docIds.length) {
+    toast('请至少选择一个文档');
+    return;
+  }
+
+  const btn = $('#btn-graph-rebuild');
+  btn.disabled = true;
+  btn.textContent = '构建中...';
+
+  const progress = $('#graph-repair-progress');
+  progress.classList.remove('hidden');
+  progress.innerHTML = '';
+
+  try {
+    const r = await fetch(`${API}/api/graph/rebuild?group=${encodeURIComponent(state.group)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ doc_ids: docIds }),
+    });
+    const reader = r.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const lines = buf.split('\n');
+      buf = lines.pop();
+      for (const line of lines) {
+        if (!line.startsWith('data: ')) continue;
+        try {
+          const data = JSON.parse(line.slice(6));
+          if (data.step === 'extracting') {
+            const div = document.createElement('div');
+            div.className = 'repair-item';
+            div.innerHTML = `<span class="repair-name">${data.filename}</span> <span class="repair-step">提取文本...</span>`;
+            div.dataset.docId = data.doc_id;
+            progress.appendChild(div);
+          } else if (data.step === 'graph') {
+            const item = progress.querySelector(`[data-doc-id="${data.doc_id}"]`);
+            if (item) {
+              item.querySelector('.repair-step').textContent = 'LLM 提取图谱...';
+            }
+          } else if (data.step === 'done') {
+            const item = progress.querySelector(`[data-doc-id="${data.doc_id}"]`);
+            if (item) {
+              item.querySelector('.repair-step').textContent = `✓ K:${data.knowledge_nodes} P:${data.problem_nodes} E:${data.edges}`;
+              item.classList.add('done');
+            }
+          } else if (data.step === 'error') {
+            const item = progress.querySelector(`[data-doc-id="${data.doc_id}"]`) || document.createElement('div');
+            if (!item.parentNode) {
+              item.className = 'repair-item';
+              item.dataset.docId = data.doc_id;
+              progress.appendChild(item);
+            }
+            item.classList.add('error');
+            item.innerHTML = `<span class="repair-name">${data.doc_id}</span> <span class="repair-step">✗ ${data.error}</span>`;
+          } else if (data.step === 'merging') {
+            const div = document.createElement('div');
+            div.className = 'repair-item';
+            div.innerHTML = '<span class="repair-step">合并图谱...</span>';
+            progress.appendChild(div);
+          } else if (data.step === 'merge_done') {
+            const div = document.createElement('div');
+            div.className = 'repair-item done';
+            div.innerHTML = `<span class="repair-step">✓ 合并完成 — K:${data.knowledge_nodes} P:${data.problem_nodes} E:${data.edges}</span>`;
+            progress.appendChild(div);
+            toast('图谱修复完成');
+          }
+        } catch (_) { /* ignore */ }
+      }
+    }
+  } catch (e) {
+    progress.innerHTML += `<div class="repair-item error"><span>请求失败: ${e.message}</span></div>`;
+  }
+
+  btn.disabled = false;
+  btn.textContent = '重新构建选中图谱';
+  await loadGraphStatus();
+});
+
 // ── Init ─────────────────────────────────────────────────────────────────────
 document.addEventListener('DOMContentLoaded', () => {
   loadGroups();
   loadDocumentList();
-  loadNote();
+  loadNoteList().then(() => loadNote());
 });
 
 // Ctrl+S to save
@@ -821,4 +1243,30 @@ document.addEventListener('keydown', (e) => {
     e.preventDefault();
     saveNote();
   }
+});
+
+// ── Image light box ─────────────────────────────────────────────────────────
+dom.mdPreview.addEventListener('click', (e) => {
+  const img = e.target.closest('img');
+  if (!img || !img.src) return;
+
+  const overlay = document.createElement('div');
+  overlay.className = 'md-image-lightbox';
+
+  const fullImg = document.createElement('img');
+  fullImg.src = img.src;
+  fullImg.alt = img.alt || '';
+  overlay.appendChild(fullImg);
+
+  const close = () => overlay.remove();
+  overlay.addEventListener('click', (ev) => {
+    if (ev.target === overlay) close();
+  });
+
+  const onKey = (ev) => {
+    if (ev.key === 'Escape') { close(); document.removeEventListener('keydown', onKey); }
+  };
+  document.addEventListener('keydown', onKey);
+
+  document.body.appendChild(overlay);
 });

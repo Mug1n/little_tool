@@ -1,5 +1,39 @@
 # 版本历史
 
+## v0.7.0 (2026-06-17)
+
+### 新增
+- **多笔记管理**：笔记从单文件改为下拉选择，支持新建/重命名/删除（删除与重命名前自动备份到 `.backup/`）
+  - 后端新增 `GET /api/notes`（列出笔记）、`DELETE /api/notes/{name}`、`PATCH /api/notes/{name}`（重命名）
+  - agent 新增 `list_notes` / `read_note` 工具，可参考其他笔记内容；当前打开笔记返回内存版本（含未保存编辑）
+- **编辑模式**：对话面板新增"编辑模式"，agent 可直接通过 `edit_note` 工具改写当前笔记，前端实时同步（`note_update` 事件）
+- **图谱修复面板**：工具栏新增"🔧 图谱"按钮，弹窗按文档显示图谱状态（正常/空/缺失/损坏），可勾选后流式重建并自动合并
+  - 后端新增 `GET /api/graph/status`、`POST /api/graph/rebuild`（SSE 流式）
+- **新文档类型**：上传类型新增"资料"（material，参与知识抽取）和"作业题"（homework，参与试卷检索）
+- **PDF 翻页增强**：左右点击区翻页 + 滚轮到边界自动翻页
+- **截图体验增强**：插入截图改为下拉菜单（剪贴板粘贴 / 最近截图缓存 / 选择文件），支持全页 Ctrl+V 粘贴图片
+- **图片灯箱**：笔记预览中点击图片可全屏查看
+- **资源服务**：新增 `GET /api/assets/{name}`，预览图片经后端按 group 提供
+
+### 变更
+- **分词检索**：`search_keyword` 和 `query_graph` 改为基于 jieba 的 token 级匹配并按命中数打分排序，无结果时返回提示（`requirements.txt` 新增 `jieba`）
+- `search_keyword` 返回结构由 list 改为 `{results, hint}`
+- agent 工具循环加入重复调用检测（连续 3 轮相同调用自动终止），最大轮次提升（edit 15 / 其他 10）
+- `chat_stream` 新增 `note_name` 参数；system prompt 注入当前笔记名与笔记参考说明
+- `extract_graph_for_doc` 支持超长文本分块抽取（最多 3 块，重叠 1000 字）并合并去重；失败时打印诊断日志
+- `read_pages` 文档不存在时返回可用 doc_id 列表；讲义大纲注入 doc_id
+- 新增 `OPENAI_MAX_TOKENS` 配置项（默认 16384）
+- `/api/chat` 包裹 `safe_stream`，流式异常转为 `error` 事件返回
+- 前端聊天工具调用显示成功/失败状态；请求加 5 分钟超时
+
+### 修复
+- **代理密钥泄露**：`.env.example` 中的真实 API key 替换为占位符，并清理 git 历史
+- **代理字符崩溃**：PDF 抽取/片段生成对孤立代理字符（如数学符号 `\ud835`）做 `errors="replace"` 清洗，避免后续 JSON 编码崩溃
+- 索引/TOC 缓存读取失败（JSON/Unicode 解码错误）时自动删除损坏缓存重建
+- 修正 `build_toc_map` 中 `needs_vl` 误用 `pages` 应为 `pages_meta`
+
+---
+
 ## v0.6.0 (2026-06-05)
 
 ### 变更
