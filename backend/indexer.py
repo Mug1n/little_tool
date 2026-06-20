@@ -51,9 +51,12 @@ def get_map(group: str) -> list[dict]:
 
 
 def read_pages(doc_id: str, page_start: int, page_end: int | None = None,
-               expand: int = 1, group: str = "default") -> str:
+               expand: int = 1, group: str = "default",
+               seen_pages: set[int] | None = None) -> str:
     """L1/L2: read full text of specified page range from a document.
-    expand: number of adjacent pages to include before/after (L2 adjacency)."""
+    expand: number of adjacent pages to include before/after (L2 adjacency).
+    seen_pages: if given, pages already returned earlier this conversation are
+    skipped (and added to the set), so overlapping re-reads don't waste tokens."""
     manifest = _load_manifest(group)
     if doc_id not in manifest["documents"]:
         available = "\n".join(f"  {did} → {info['filename']}" for did, info in list(manifest["documents"].items())[:10])
@@ -70,13 +73,30 @@ def read_pages(doc_id: str, page_start: int, page_end: int | None = None,
     start = max(1, page_start - expand)
     end = min(total, page_end + expand)
 
-    lines = [f"--- Document: {manifest['documents'][doc_id]['filename']} "
-             f"(Pages {start}-{end}, requested {page_start}-{page_end}) ---"]
+    fname = manifest['documents'][doc_id]['filename']
+    body = []
+    skipped = []
     for p in pages:
         if start <= p["page_num"] <= end:
+            if seen_pages is not None and p["page_num"] in seen_pages:
+                skipped.append(p["page_num"])
+                continue
             marker = " ***" if page_start <= p["page_num"] <= page_end else ""
-            lines.append(f"\n[Page {p['page_num']}{marker}]\n{p['text']}")
-    return "\n".join(lines)
+            body.append(f"\n[Page {p['page_num']}{marker}]\n{p['text']}")
+            if seen_pages is not None:
+                seen_pages.add(p["page_num"])
+
+    # Everything in this range was already read earlier — don't re-read, point back.
+    if seen_pages is not None and not body:
+        return (f"--- Document: {fname} (Pages {start}-{end}) ---\n"
+                f"[这些页此前已读取过，内容见之前的工具结果，请勿重复读取。"
+                f"若答案不在其中，请改读其他页码或基于已有信息作答。]")
+
+    header = f"--- Document: {fname} (Pages {start}-{end}, requested {page_start}-{page_end}) ---"
+    if skipped:
+        rng = f"{min(skipped)}-{max(skipped)}" if len(skipped) > 1 else str(skipped[0])
+        header += f"\n[第 {rng} 页此前已读，下方仅列新增页面]"
+    return header + "\n" + "\n".join(body)
 
 
 def get_exam_texts(group: str) -> list[dict]:

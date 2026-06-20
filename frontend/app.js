@@ -1083,6 +1083,240 @@ $('#btn-new-group').addEventListener('click', async () => {
   }
 });
 
+// ── Doc management (move / delete / rename / retype) ─────────────────────────
+
+const DOC_TYPE_LABELS = { lecture: '讲义', material: '资料', homework: '作业题', exam: '试卷' };
+
+async function moveDoc(docId, target) {
+  const r = await fetch(
+    `${API}/api/documents/${docId}/move?group=${encodeURIComponent(state.group)}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ target_group: target }),
+    }
+  );
+  if (!r.ok) {
+    const err = await r.json().catch(() => ({}));
+    throw new Error(err.detail || r.status);
+  }
+  return r.json();
+}
+
+async function deleteDoc(docId) {
+  const r = await fetch(
+    `${API}/api/documents/${docId}?group=${encodeURIComponent(state.group)}`,
+    { method: 'DELETE' }
+  );
+  if (!r.ok) {
+    const err = await r.json().catch(() => ({}));
+    throw new Error(err.detail || r.status);
+  }
+  return r.json();
+}
+
+async function updateDoc(docId, patch) {
+  const r = await fetch(
+    `${API}/api/documents/${docId}?group=${encodeURIComponent(state.group)}`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    }
+  );
+  if (!r.ok) {
+    const err = await r.json().catch(() => ({}));
+    throw new Error(err.detail || r.status);
+  }
+  return r.json();
+}
+
+// Clear PDF view if the affected doc is the one currently open
+function clearViewIfCurrent(docId) {
+  if (state.currentDocId === docId) {
+    state.currentDocId = null;
+    state.pdfDoc = null;
+    dom.pdfSelector.value = '';
+    dom.pdfContainer.removeAttribute('data-loaded');
+  }
+}
+
+// Re-extract one doc's graph via the existing SSE rebuild endpoint
+async function rebuildDocGraph(docId, filename) {
+  const progress = $('#doc-manage-progress');
+  progress.classList.remove('hidden');
+  const div = document.createElement('div');
+  div.className = 'repair-item';
+  div.innerHTML = `<span class="repair-name">${filename}</span> <span class="repair-step">重建图谱中...</span>`;
+  progress.appendChild(div);
+
+  try {
+    const r = await fetch(`${API}/api/graph/rebuild?group=${encodeURIComponent(state.group)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ doc_ids: [docId] }),
+    });
+    const reader = r.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const lines = buf.split('\n');
+      buf = lines.pop();
+      for (const line of lines) {
+        if (!line.startsWith('data: ')) continue;
+        try {
+          const data = JSON.parse(line.slice(6));
+          if (data.step === 'graph') {
+            div.querySelector('.repair-step').textContent = 'LLM 提取图谱...';
+          } else if (data.step === 'done') {
+            div.querySelector('.repair-step').textContent = `✓ K:${data.knowledge_nodes} P:${data.problem_nodes} E:${data.edges}`;
+            div.classList.add('done');
+          } else if (data.step === 'error') {
+            div.querySelector('.repair-step').textContent = `✗ ${data.error}`;
+            div.classList.add('error');
+          } else if (data.step === 'merge_done') {
+            toast('图谱已重建');
+          }
+        } catch (_) { /* ignore */ }
+      }
+    }
+  } catch (e) {
+    div.querySelector('.repair-step').textContent = `✗ ${e.message}`;
+    div.classList.add('error');
+  }
+}
+
+$('#btn-manage-docs').addEventListener('click', async () => {
+  $('#doc-manage-modal').classList.remove('hidden');
+  await loadDocManageList();
+});
+
+$('#btn-doc-manage-close').addEventListener('click', () => {
+  $('#doc-manage-modal').classList.add('hidden');
+  $('#doc-manage-progress').classList.add('hidden');
+  $('#doc-manage-progress').innerHTML = '';
+});
+
+$('#doc-manage-modal').addEventListener('click', (e) => {
+  if (e.target === $('#doc-manage-modal')) {
+    $('#doc-manage-modal').classList.add('hidden');
+  }
+});
+
+async function loadDocManageList() {
+  const list = $('#doc-manage-list');
+  list.innerHTML = '<em>加载中...</em>';
+  let docs = [], groups = [];
+  try {
+    const [dr, gr] = await Promise.all([
+      fetch(`${API}/api/documents?group=${encodeURIComponent(state.group)}`),
+      fetch(`${API}/api/groups`),
+    ]);
+    docs = (await dr.json()).documents || [];
+    groups = ((await gr.json()).groups || []).filter(g => g !== state.group);
+  } catch (e) {
+    list.innerHTML = `<em style="color:var(--warn)">加载失败: ${e.message}</em>`;
+    return;
+  }
+
+  if (!docs.length) {
+    list.innerHTML = '<em>当前分组没有文档</em>';
+    $('#doc-manage-summary').textContent = '';
+    return;
+  }
+
+  $('#doc-manage-summary').textContent = `共 ${docs.length} 个文档（分组：${state.group}）`;
+  list.innerHTML = '';
+  docs.forEach(d => {
+    const row = document.createElement('div');
+    row.className = 'doc-manage-row';
+    row.dataset.docId = d.id;
+
+    const typeOpts = Object.entries(DOC_TYPE_LABELS)
+      .map(([v, l]) => `<option value="${v}" ${d.type === v ? 'selected' : ''}>${l}</option>`)
+      .join('');
+    const moveOpts = groups.length
+      ? `<option value="">移动到…</option>` + groups.map(g => `<option value="${g}">→ ${g}</option>`).join('')
+      : `<option value="">（无其他分组）</option>`;
+
+    row.innerHTML = `
+      <span class="dm-name" title="点击重命名">${d.filename}</span>
+      <select class="dm-type">${typeOpts}</select>
+      <select class="dm-move">${moveOpts}</select>
+      <button class="dm-delete" title="删除">🗑</button>
+    `;
+    list.appendChild(row);
+
+    // Rename
+    row.querySelector('.dm-name').addEventListener('click', async () => {
+      const newName = prompt('新文件名：', d.filename);
+      if (!newName || !newName.trim() || newName.trim() === d.filename) return;
+      try {
+        await updateDoc(d.id, { filename: newName.trim() });
+        toast('已重命名');
+        await loadDocManageList();
+        await loadDocumentList();
+      } catch (e) {
+        toast(`重命名失败：${e.message}`);
+      }
+    });
+
+    // Change type
+    row.querySelector('.dm-type').addEventListener('change', async (ev) => {
+      const newType = ev.target.value;
+      try {
+        const res = await updateDoc(d.id, { type: newType });
+        toast(`类型已改为 ${DOC_TYPE_LABELS[newType]}`);
+        if (res.need_reextract) {
+          await rebuildDocGraph(d.id, d.filename);
+        }
+        await loadDocumentList();
+      } catch (e) {
+        toast(`改类型失败：${e.message}`);
+        ev.target.value = d.type;
+      }
+    });
+
+    // Move
+    row.querySelector('.dm-move').addEventListener('change', async (ev) => {
+      const target = ev.target.value;
+      if (!target) return;
+      if (!confirm(`把《${d.filename}》移动到「${target}」？`)) {
+        ev.target.value = '';
+        return;
+      }
+      try {
+        await moveDoc(d.id, target);
+        toast(`已移动到 ${target}`);
+        clearViewIfCurrent(d.id);
+        await loadDocManageList();
+        await loadDocumentList();
+      } catch (e) {
+        toast(`移动失败：${e.message}`);
+        ev.target.value = '';
+      }
+    });
+
+    // Delete
+    row.querySelector('.dm-delete').addEventListener('click', async () => {
+      if (!confirm(`确认删除《${d.filename}》？\n将一并删除 PDF、索引与图谱缓存，且无法恢复。`)) return;
+      try {
+        await deleteDoc(d.id);
+        toast(`已删除《${d.filename}》`);
+        clearViewIfCurrent(d.id);
+        await loadDocManageList();
+        await loadDocumentList();
+      } catch (e) {
+        toast(`删除失败：${e.message}`);
+      }
+    });
+  });
+}
+
+
 // ── Graph Repair ─────────────────────────────────────────────────────────────
 
 const STATUS_LABELS = {

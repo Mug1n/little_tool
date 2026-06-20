@@ -1,5 +1,47 @@
 # 版本历史
 
+## v0.7.3 (2026-06-20)
+
+### 新增
+- **知识体系骨架预注入**：`backend/graph.py` 新增 `get_graph_skeleton()`，按「文档 → 章节 → 概念名(页码)」聚合全部知识点（仅名称不含 content，默认上限 300 节点，约 5KB），在 `backend/llm.py` `chat_stream()` 中注入 system prompt 的「知识体系骨架」小节。LLM 开局即掌握知识全貌，可直接 `read_pages(doc_id, page)` 钻取原文，不必反复 `query_graph` 试探节点。
+
+### 变更
+- **检索流程改为骨架优先**：`SYSTEM_PROMPT` 第 3 条规则重写——骨架命中的概念直接 `read_pages`，仅在骨架未收录、需题目/跨文档关系、或图谱未命中时才 `query_graph`/`search`。
+- **图谱概要去除高频节点列表**：`get_graph_summary` 的 `top_knowledge` 不再注入 prompt（已被骨架取代），仅保留节点/边计数。
+
+### 修复
+- **`read_pages` 重叠范围重读**：`backend/indexer.py` `read_pages()` 新增 `seen_pages` 参数（按 doc_id 记录本轮对话已返回的页号）。模型渐进加宽窗口（如 `5-15`→`5-20`→`7-30`）时，重叠页不再重复返回正文，仅列新增页并提示"第 X 页此前已读"；整段都已读过则返回"请勿重复读取"提示。`backend/llm.py` 为每个 doc_id 维护 `seen_pages` 集合并传入；`read_pages` 因此移出精确缓存集（改由页级去重接管），其"全部已读"响应计入 `duplicate_hits`。
+- **工具调用重复检索**：`backend/llm.py` `chat_stream()` 的循环检测从「整轮签名连续 3 次相同」改为「单次调用(工具名+参数)级缓存去重」。重复的 `search`/`query_graph`/`list_notes` 调用直接返回缓存结果并附提示，不再真正执行；累计重复（含 `read_pages` 全已读）3 次则提前终止。原检测因每轮参数微变而从不触发，导致同一查询执行十余次、逼近轮次上限。
+
+## v0.7.2 (2026-06-20)
+
+### 变更
+- **告知 agent 工具调用预算**：`backend/llm.py` `chat_stream()` 将 `max_turns`（问答 10 轮 / 编辑 15 轮）提前计算并注入 system prompt 的「工具调用预算」小节，让模型自行规划检索步骤、减少重复或无效查询；循环内复用同一变量。
+
+## v0.7.1 (2026-06-20)
+
+### 新增
+- **资料管理界面**：工具栏新增「📁 资料」按钮，打开独立弹窗集中管理当前分组的全部文档，支持增删改查：
+  - **改文件名**：点击文件名重命名（仅改 manifest 显示名，物理文件不动）
+  - **改类型**：下拉切换讲义/资料/作业题/试卷；跨阵营（知识⇄试卷）自动删旧图谱缓存并触发重提取，同阵营仅改 manifest
+  - **移动分区**：下拉选择目标分组，连同 PDF 与各类缓存迁移
+  - **删除**：删除文档及其全部缓存
+  - 后端新增 `PATCH /api/documents/{doc_id}`（改名/改类型，跨阵营返回 `need_reextract`）；移动/删除复用 `POST /api/documents/{doc_id}/move`、`DELETE /api/documents/{doc_id}`；重提取复用 `POST /api/graph/rebuild`（SSE）
+  - 前端 `app.js` 新增 `loadDocManageList` 及 `moveDoc`/`deleteDoc`/`updateDoc`/`rebuildDocGraph` 等函数
+- **文档移动分组**：可把当前文档连同 PDF、分页/TOC 缓存、单文档图谱缓存、OCR 缓存一起迁移到其他分组，并自动重建两边的合并图谱
+  - 后端新增 `POST /api/documents/{doc_id}/move`（搬移 `pdfs/{doc_id}.pdf`、`index/{doc_id}.json`、`index/{doc_id}_graph.json`、`index/{doc_id}_ocr.json`，迁移 manifest 条目并更新 `file_path`）
+- **删除文档**：删除当前文档及其全部缓存（PDF/索引/图谱/OCR），确认后执行并重建合并图谱
+  - 后端新增 `DELETE /api/documents/{doc_id}`
+
+### 变更
+- 工具栏临时加的「移动到…」「🗑」按钮已移除，移动/删除功能统一收进「📁 资料」管理弹窗
+
+### 修复
+- **API 连接失败**：`.env` 的 `OPENAI_BASE_URL` 补上缺失的 `/v1` 后缀，修复请求打到错误路径导致的连接错误
+- **图谱提取断连**：`extract_graph_for_doc._extract_chunk` 改为流式调用（`stream=True`）并累积内容，避免中转代理对长耗时非流式请求 `Server disconnected`；补充 `max_tokens` 限制与最多 3 次退避重试
+
+---
+
 ## v0.7.0 (2026-06-17)
 
 ### 新增

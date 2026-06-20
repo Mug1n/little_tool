@@ -171,6 +171,128 @@ def api_list_documents(group: str = Query(DEFAULT_GROUP)):
     return {"documents": list(manifest["documents"].values()), "group": group}
 
 
+class DocMoveRequest(BaseModel):
+    target_group: str
+
+
+@app.post("/api/documents/{doc_id}/move")
+def api_move_document(doc_id: str, body: DocMoveRequest, group: str = Query(DEFAULT_GROUP)):
+    target = body.target_group.strip()
+    if not target or "/" in target or "\\" in target:
+        raise HTTPException(400, "Invalid target group")
+    if target == group:
+        raise HTTPException(400, "Target group is the same as source")
+
+    src_manifest = _load_manifest(group)
+    if doc_id not in src_manifest["documents"]:
+        raise HTTPException(404, "Document not found")
+
+    src_dirs = get_dirs(group)
+    dst_dirs = ensure_dirs(target)
+    info = src_manifest["documents"][doc_id]
+
+    # Move associated files: PDF, page/TOC cache, per-doc graph cache, OCR cache
+    moves = [
+        (src_dirs["pdf"] / f"{doc_id}.pdf", dst_dirs["pdf"] / f"{doc_id}.pdf"),
+        (src_dirs["index"] / f"{doc_id}.json", dst_dirs["index"] / f"{doc_id}.json"),
+        (src_dirs["index"] / f"{doc_id}_graph.json", dst_dirs["index"] / f"{doc_id}_graph.json"),
+        (src_dirs["index"] / f"{doc_id}_ocr.json", dst_dirs["index"] / f"{doc_id}_ocr.json"),
+    ]
+    for src, dst in moves:
+        if src.exists():
+            shutil.move(str(src), str(dst))
+
+    # Update file_path in the moved document entry
+    info["file_path"] = str(dst_dirs["pdf"] / f"{doc_id}.pdf")
+
+    # Move manifest entry
+    dst_manifest = _load_manifest(target)
+    dst_manifest.setdefault("documents", {})[doc_id] = info
+    _save_manifest(target, dst_manifest)
+    del src_manifest["documents"][doc_id]
+    _save_manifest(group, src_manifest)
+
+    # Rebuild merged graph for both groups
+    merge_graph(group)
+    merge_graph(target)
+
+    return {"ok": True, "doc_id": doc_id, "from": group, "to": target}
+
+
+@app.delete("/api/documents/{doc_id}")
+def api_delete_document(doc_id: str, group: str = Query(DEFAULT_GROUP)):
+    manifest = _load_manifest(group)
+    if doc_id not in manifest["documents"]:
+        raise HTTPException(404, "Document not found")
+
+    dirs = get_dirs(group)
+    # Remove associated files: PDF, page/TOC cache, per-doc graph cache, OCR cache
+    for p in (
+        dirs["pdf"] / f"{doc_id}.pdf",
+        dirs["index"] / f"{doc_id}.json",
+        dirs["index"] / f"{doc_id}_graph.json",
+        dirs["index"] / f"{doc_id}_ocr.json",
+    ):
+        if p.exists():
+            p.unlink()
+
+    del manifest["documents"][doc_id]
+    _save_manifest(group, manifest)
+
+    # Rebuild merged graph without the deleted document
+    merge_graph(group)
+
+    return {"ok": True, "doc_id": doc_id, "group": group}
+
+
+VALID_DOC_TYPES = {"lecture", "material", "homework", "exam"}
+KNOWLEDGE_TYPES = {"lecture", "material"}
+
+
+class DocUpdateRequest(BaseModel):
+    filename: str | None = None
+    type: str | None = None
+
+
+@app.patch("/api/documents/{doc_id}")
+def api_update_document(doc_id: str, body: DocUpdateRequest, group: str = Query(DEFAULT_GROUP)):
+    manifest = _load_manifest(group)
+    if doc_id not in manifest["documents"]:
+        raise HTTPException(404, "Document not found")
+
+    info = manifest["documents"][doc_id]
+    need_reextract = False
+
+    if body.filename is not None:
+        new_name = body.filename.strip()
+        if not new_name:
+            raise HTTPException(400, "Filename cannot be empty")
+        info["filename"] = new_name
+
+    if body.type is not None:
+        new_type = body.type.strip()
+        if new_type not in VALID_DOC_TYPES:
+            raise HTTPException(400, f"Invalid type: {new_type}")
+        old_type = info.get("type", "lecture")
+        if new_type != old_type:
+            info["type"] = new_type
+            # Cross-camp change (knowledge <-> exam) invalidates the graph cache
+            crossed = (old_type in KNOWLEDGE_TYPES) != (new_type in KNOWLEDGE_TYPES)
+            if crossed:
+                cache_path = get_dirs(group)["index"] / f"{doc_id}_graph.json"
+                if cache_path.exists():
+                    cache_path.unlink()
+                need_reextract = True
+
+    _save_manifest(group, manifest)
+
+    if need_reextract:
+        # Drop stale nodes from the merged graph; frontend triggers re-extract via /rebuild
+        merge_graph(group)
+
+    return {"ok": True, "doc_id": doc_id, "need_reextract": need_reextract}
+
+
 # ── PDF serving (for PDF.js) ─────────────────────────────────────────────────
 
 @app.get("/api/pdf/{doc_id}")

@@ -425,6 +425,41 @@ button.active { background: var(--accent); border-color: var(--accent); }
 .repair-item.done .repair-step { color: var(--good); }
 .repair-item.error .repair-step { color: #f06060; }
 
+/* Doc management modal */
+#doc-manage-summary { font-size: 12px; color: var(--text2); margin-bottom: 8px; }
+#doc-manage-list {
+  max-height: 50vh; overflow-y: auto;
+  display: flex; flex-direction: column; gap: 2px;
+}
+.doc-manage-row {
+  display: flex; align-items: center; gap: 8px;
+  padding: 5px 8px; border-radius: 4px; font-size: 13px;
+}
+.doc-manage-row:hover { background: var(--surface2); }
+.doc-manage-row .dm-name {
+  flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  cursor: pointer; padding: 2px 4px; border-radius: 3px;
+}
+.doc-manage-row .dm-name:hover { background: var(--bg); text-decoration: underline; }
+.doc-manage-row .dm-type,
+.doc-manage-row .dm-move {
+  flex-shrink: 0; font-size: 12px;
+  background: var(--surface2); color: var(--text);
+  border: 1px solid var(--border); border-radius: 3px; padding: 2px 4px;
+}
+.doc-manage-row .dm-delete {
+  flex-shrink: 0; cursor: pointer; font-size: 12px;
+  background: transparent; border: 1px solid var(--border);
+  border-radius: 3px; padding: 2px 6px;
+}
+.doc-manage-row .dm-delete:hover { background: rgba(240,96,96,0.2); }
+#doc-manage-progress {
+  margin-top: 10px; padding: 8px;
+  background: var(--bg); border-radius: var(--radius);
+  max-height: 25vh; overflow-y: auto;
+  display: flex; flex-direction: column; gap: 3px;
+}
+
 #btn-graph-repair {
   padding: 4px 8px; font-size: 12px;
   background: var(--surface2); color: var(--text);

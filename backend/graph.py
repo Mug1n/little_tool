@@ -3,8 +3,9 @@ cross-layer edges, merged per-group. Query with BFS traversal."""
 
 import json
 import sys
+import asyncio
 import traceback
-from .config import get_dirs, LLM_AVAILABLE, OPENAI_MODEL
+from .config import get_dirs, LLM_AVAILABLE, OPENAI_MODEL, OPENAI_MAX_TOKENS
 
 try:
     import jieba
@@ -109,23 +110,38 @@ async def extract_graph_for_doc(doc_id: str, filepath: str, doc_type: str,
 
     async def _extract_chunk(chunk_text: str, label: str = "") -> dict:
         prompt = base_prompt + chunk_text
-        try:
-            resp = await client.chat.completions.create(
-                model=OPENAI_MODEL,
-                messages=[{"role": "user", "content": prompt}],
-                temperature=0.2,
-            )
-            raw = resp.choices[0].message.content or ""
-            parsed = _parse_json(raw)
-            if parsed is None:
-                print(f"\n[图谱提取] JSON 解析失败，原始响应前500字符: {raw[:500]}", file=sys.stderr, flush=True)
+        last_err = None
+        for attempt in range(3):
+            try:
+                stream = await client.chat.completions.create(
+                    model=OPENAI_MODEL,
+                    messages=[{"role": "user", "content": prompt}],
+                    temperature=0.2,
+                    max_tokens=OPENAI_MAX_TOKENS,
+                    stream=True,
+                )
+                raw = ""
+                async for chunk in stream:
+                    if not chunk.choices:
+                        continue
+                    piece = chunk.choices[0].delta.content
+                    if piece:
+                        raw += piece
+                parsed = _parse_json(raw)
+                if parsed is None:
+                    print(f"\n[图谱提取] JSON 解析失败，原始响应前500字符: {raw[:500]}", file=sys.stderr, flush=True)
+                    return {"knowledge_nodes": [], "problem_nodes": [], "edges": []}
+                return parsed
+            except Exception as e:
+                last_err = e
+                print(f"\n[图谱提取] LLM 调用失败 (尝试 {attempt + 1}/3): {e}", file=sys.stderr, flush=True)
+                if attempt < 2:
+                    await asyncio.sleep(2 * (attempt + 1))
+                    continue
+                traceback.print_exc(file=sys.stderr)
+                sys.stderr.flush()
                 return {"knowledge_nodes": [], "problem_nodes": [], "edges": []}
-            return parsed
-        except Exception as e:
-            print(f"\n[图谱提取] LLM 调用失败: {e}", file=sys.stderr, flush=True)
-            traceback.print_exc(file=sys.stderr)
-            sys.stderr.flush()
-            return {"knowledge_nodes": [], "problem_nodes": [], "edges": []}
+        return {"knowledge_nodes": [], "problem_nodes": [], "edges": []}
 
     if len(text) <= CHUNK_SIZE:
         result = await _extract_chunk(text)
@@ -389,6 +405,65 @@ def get_graph_summary(group: str, top_n: int = 10) -> dict:
         "edge_count": len(edges),
         "top_knowledge": top_names,
     }
+
+
+# ── Graph skeleton for system prompt ─────────────────────────────────────────
+
+def get_graph_skeleton(group: str, max_nodes: int = 300) -> str:
+    """Return a compact text outline of the knowledge system: concept names grouped
+    by document → section. Names only (no content), so the LLM sees the whole
+    structure upfront and can jump straight to read_pages instead of repeatedly
+    calling query_graph/search to discover what exists."""
+    dirs = get_dirs(group)
+    graph_path = dirs["index"].parent / "graph.json"
+    if not graph_path.exists():
+        return ""
+
+    with open(graph_path, "r", encoding="utf-8") as f:
+        graph = json.load(f)
+
+    k_nodes = graph.get("knowledge_nodes", {})
+    if not k_nodes:
+        return ""
+
+    # Group knowledge node names by doc_id → section, preserving page for navigation
+    from .indexer import get_map
+    map_data = get_map(group) or []
+    doc_names = {d["doc_id"]: d["filename"] for d in map_data}
+
+    grouped: dict[str, dict[str, list[tuple[int, str]]]] = {}
+    for node in k_nodes.values():
+        did = node.get("doc_id", "?")
+        section = node.get("section", "") or "（未分章）"
+        page = node.get("page", 0) or 0
+        grouped.setdefault(did, {}).setdefault(section, []).append((page, node.get("name", "")))
+
+    lines = []
+    count = 0
+    truncated = False
+    for did, sections in grouped.items():
+        if truncated:
+            break
+        fname = doc_names.get(did, did)
+        lines.append(f"《{fname}》")
+        for section, items in sections.items():
+            items.sort(key=lambda x: x[0])
+            names = []
+            for page, name in items:
+                if count >= max_nodes:
+                    truncated = True
+                    break
+                names.append(f"{name}(p.{page})" if page else name)
+                count += 1
+            if names:
+                lines.append(f"  {section}: " + "、".join(names))
+            if truncated:
+                break
+
+    skeleton = "\n".join(lines)
+    if truncated:
+        skeleton += f"\n（知识点过多，仅列出前 {max_nodes} 个，其余用 query_graph 检索）"
+    return skeleton
 
 
 # ── Remove document from graph ───────────────────────────────────────────────

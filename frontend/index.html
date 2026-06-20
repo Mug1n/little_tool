@@ -31,6 +31,7 @@
     <button id="btn-prev" disabled>&lt; 上页</button>
     <input type="number" id="page-num-input" value="1" min="1" style="width:50px" disabled>
     <button id="btn-next" disabled>下页 &gt;</button>
+    <button id="btn-manage-docs" title="资料管理">📁 资料</button>
     <button id="btn-graph-repair" title="修复图谱">🔧 图谱</button>
   </div>
   <div class="toolbar-right">
@@ -136,6 +137,19 @@
     <div class="modal-actions">
       <button id="btn-graph-rebuild">重新构建选中图谱</button>
       <button id="btn-graph-close">关闭</button>
+    </div>
+  </div>
+</div>
+
+<!-- Doc manage modal -->
+<div id="doc-manage-modal" class="modal hidden">
+  <div class="modal-content modal-wide">
+    <h3>资料管理</h3>
+    <div id="doc-manage-summary"></div>
+    <div id="doc-manage-list"></div>
+    <div id="doc-manage-progress" class="hidden"></div>
+    <div class="modal-actions">
+      <button id="btn-doc-manage-close">关闭</button>
     </div>
   </div>
 </div>
