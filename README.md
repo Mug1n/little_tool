@@ -65,7 +65,7 @@ little_tool/
 │   ├── indexer.py       渐进式检索：L0 地图 / L1 章节钻取 / L2 邻接扩展 / jieba 分词 search / 试卷全量载入，OCR fallback
 │   ├── pdf_utils.py     pypdf 文本抽取 + OCR fallback，三级 TOC 回退（书签→启发式→VL），TOC 片段生成，代理字符清洗
 │   ├── ocr.py           OCR 核心模块：PyMuPDF 渲染 PDF→图片，RapidOCR（ONNX）识别文字，JSON 缓存
-│   └── graph.py         轻量 Graph RAG：逐文档 LLM 实体抽取（超长分块），两层图谱（知识+题目）合并，jieba 打分 BFS 查询，知识体系骨架预注入
+│   └── graph.py         轻量 Graph RAG：逐文档 LLM 逐页实体抽取（页标题即核心概念，超长分块），两层图谱（知识+题目）合并，jieba 打分 BFS 查询，知识体系骨架预注入
 ├── frontend/
 │   ├── index.html       三栏布局：PDF 阅读区 / Agent 对话面板 / MD 编辑器，图谱修复弹窗，资料管理弹窗
 │   ├── app.js           核心逻辑：PDF.js 渲染翻页（点击区/滚轮翻页），划词引用，框选截图，SSE 流式聊天，

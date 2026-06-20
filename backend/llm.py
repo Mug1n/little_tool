@@ -199,9 +199,11 @@ async def chat_stream(
     # Build system prompt with compact L0 map
     system_content = SYSTEM_PROMPT
     map_data = get_map(group)
+    doc_name_map: dict[str, str] = {}
     if map_data:
         compact = []
         for doc in map_data:
+            doc_name_map[doc["doc_id"]] = doc["filename"]
             toc_titles = [f"{t['title']}(p.{t['page']})" for t in doc.get("toc", [])[:20]]
             line = f"- {doc['filename']} [{doc['total_pages']}页]"
             if toc_titles:
@@ -264,16 +266,44 @@ async def chat_stream(
         available_tools = TOOLS
 
     full_messages = [{"role": "system", "content": system_content}] + messages
+    base_system_content = system_content  # immutable base; seen-pages map appended per turn
 
     # Tool calling loop
     tool_cache: dict[str, str] = {}  # (name + args) → result, dedup identical calls
     seen_pages: dict[str, set[int]] = {}  # doc_id → pages already returned by read_pages
-    duplicate_hits = 0  # count repeated identical calls to abort runaway loops
+    duplicate_hits = 0  # count repeated identical/already-read calls
+    force_answer = False  # set when repeats pile up → next turn drops tools to force an answer
     for turn in range(max_turns):
+        # Refresh the "already-read" map so the model knows—before calling—what it has read,
+        # cutting repeat read_pages requests at the source rather than only filtering them after.
+        if any(seen_pages.values()):
+            read_lines = []
+            for did, pset in seen_pages.items():
+                if not pset:
+                    continue
+                fname = doc_name_map.get(did, did)
+                read_lines.append(f"  《{fname}》: {_fmt_page_ranges(pset)}")
+            full_messages[0]["content"] = (
+                base_system_content
+                + "\n\n【本次已读页面】以下页面你已读取过，正文在前面的工具结果中，"
+                  "不要重复 read_pages 同一页；若需作答请直接引用，或读取尚未读过的页面。\n"
+                + "\n".join(read_lines)
+            )
+
+        # Soft brake: too many repeated/already-read calls means the model is stuck looping.
+        # Instead of hard-aborting (which leaves the user with no answer), drop the tools for
+        # this turn and tell the model to answer from what it already has.
+        if force_answer:
+            full_messages[0]["content"] += (
+                "\n\n【重要】你已多次重复检索，所需信息应已在上文工具结果中。"
+                "请立即基于已有内容作答，不要再调用任何工具。若信息确实不足，就如实说明并给出基于现有材料的最佳回答。"
+            )
+        turn_tools = available_tools if not force_answer else None
+
         stream = await client.chat.completions.create(
             model=OPENAI_MODEL,
             messages=full_messages,
-            tools=available_tools,
+            tools=turn_tools,
             max_tokens=OPENAI_MAX_TOKENS,
             stream=True,
         )
@@ -497,12 +527,6 @@ async def chat_stream(
                 "content": result,
             })
 
-        # Too many repeated calls → model is stuck, abort early to save the budget
-        if duplicate_hits >= 3:
-            yield _sse({"type": "text", "content": "\n\n> 🔄 检测到多次重复检索，已自动终止。请基于已有信息作答，或换个方式提问。"})
-            yield _sse({"type": "done"})
-            return
-
         # Heartbeat so client knows we're still working
         yield _sse({"type": "heartbeat", "turn": turn + 1})
 
@@ -536,3 +560,20 @@ async def vision_analyze(image_paths: list[str], prompt: str, group: str = "defa
 
 def _sse(data: dict) -> str:
     return f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+def _fmt_page_ranges(pages: set[int]) -> str:
+    """Collapse a set of page numbers into compact ranges, e.g. {4,5,6,9} → 'p.4-6, p.9'."""
+    if not pages:
+        return ""
+    s = sorted(pages)
+    parts = []
+    start = prev = s[0]
+    for n in s[1:]:
+        if n == prev + 1:
+            prev = n
+        else:
+            parts.append(f"p.{start}-{prev}" if start != prev else f"p.{start}")
+            start = prev = n
+    parts.append(f"p.{start}-{prev}" if start != prev else f"p.{start}")
+    return ", ".join(parts)
