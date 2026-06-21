@@ -14,6 +14,12 @@ except ImportError:
     _has_jieba = False
 
 
+# Per-document graph extraction chunking. No cap on chunk count (whole book is
+# processed); each chunk is bounded by size and aligned to TOC section starts.
+GRAPH_CHUNK_SIZE = 20000
+GRAPH_CHUNK_CONCURRENCY = 4
+
+
 # ── LLM extraction prompts ───────────────────────────────────────────────────
 
 LECTURE_EXTRACT_PROMPT = """你是一个知识图谱构建助手。请仔细阅读以下讲义内容，提取所有知识点节点和它们之间的关系。
@@ -97,22 +103,50 @@ async def extract_graph_for_doc(doc_id: str, filepath: str, doc_type: str,
         with open(cache_path, "r", encoding="utf-8") as f:
             return json.load(f)
 
-    # Build page-tagged text, chunk if too long for one LLM call
-    CHUNK_SIZE = 20000
-    OVERLAP = 1000
-    raw_text = "\n\n".join(f"[Page {p['page_num']}]\n{p['text']}" for p in pages)
-    # Sanitize: PDF text may contain lone surrogates (e.g. \ud835 from math symbols)
-    # which crash the JSON encoder later. Replace them with the U+FFFD replacement char.
-    text = raw_text.encode("utf-8", errors="replace").decode("utf-8")
+    # ── Chunk pages: align to TOC section starts, cap each chunk by size ─────────
+    # No limit on chunk count — the whole document is processed, not just the head.
+    boundaries: set[int] = set()
+    toc_cache = dirs["index"] / f"{doc_id}.json"
+    if toc_cache.exists():
+        try:
+            with open(toc_cache, "r", encoding="utf-8") as f:
+                toc_data = json.load(f)
+            boundaries = {
+                e["page"] for e in toc_data.get("toc", [])
+                if isinstance(e.get("page"), int)
+            }
+        except (json.JSONDecodeError, OSError):
+            boundaries = set()
+
+    ordered = sorted(pages, key=lambda p: p["page_num"])
+    chunks_pages: list[list[dict]] = []
+    cur: list[dict] = []
+    cur_chars = 0
+    for p in ordered:
+        # Start a new chunk at a section boundary, or when the size cap is hit.
+        if cur and (p["page_num"] in boundaries or cur_chars + p["char_count"] > GRAPH_CHUNK_SIZE):
+            chunks_pages.append(cur)
+            cur, cur_chars = [], 0
+        cur.append(p)
+        cur_chars += p["char_count"]
+    if cur:
+        chunks_pages.append(cur)
+    if not chunks_pages:
+        chunks_pages = [ordered]
+
+    def _chunk_text(chunk_pages: list[dict]) -> str:
+        raw = "\n\n".join(f"[Page {p['page_num']}]\n{p['text']}" for p in chunk_pages)
+        # Sanitize lone surrogates (e.g. \ud835 from math symbols) that crash json later
+        return raw.encode("utf-8", errors="replace").decode("utf-8")
+
     knowledge_types = ("lecture", "material")   # types that extract knowledge nodes
     base_prompt = LECTURE_EXTRACT_PROMPT if doc_type in knowledge_types else EXAM_EXTRACT_PROMPT
 
     from .llm import get_text_client
     client = get_text_client()
 
-    async def _extract_chunk(chunk_text: str, label: str = "") -> dict:
+    async def _extract_chunk(chunk_text: str) -> dict:
         prompt = base_prompt + chunk_text
-        last_err = None
         for attempt in range(3):
             try:
                 stream = await client.chat.completions.create(
@@ -135,7 +169,6 @@ async def extract_graph_for_doc(doc_id: str, filepath: str, doc_type: str,
                     return {"knowledge_nodes": [], "problem_nodes": [], "edges": []}
                 return parsed
             except Exception as e:
-                last_err = e
                 print(f"\n[图谱提取] LLM 调用失败 (尝试 {attempt + 1}/3): {e}", file=sys.stderr, flush=True)
                 if attempt < 2:
                     await asyncio.sleep(2 * (attempt + 1))
@@ -145,78 +178,73 @@ async def extract_graph_for_doc(doc_id: str, filepath: str, doc_type: str,
                 return {"knowledge_nodes": [], "problem_nodes": [], "edges": []}
         return {"knowledge_nodes": [], "problem_nodes": [], "edges": []}
 
-    if len(text) <= CHUNK_SIZE:
-        result = await _extract_chunk(text)
-    else:
-        # Split into overlapping chunks, max 3 chunks
-        chunks = []
-        pos = 0
-        while pos < len(text) and len(chunks) < 3:
-            chunk = text[pos:pos + CHUNK_SIZE]
-            chunks.append(chunk)
-            pos += CHUNK_SIZE - OVERLAP
+    # Extract all chunks with bounded concurrency
+    sem = asyncio.Semaphore(GRAPH_CHUNK_CONCURRENCY)
 
-        partials = []
-        for i, chunk in enumerate(chunks):
-            partial = await _extract_chunk(chunk, f"chunk_{i}")
-            partials.append(partial)
+    async def _guarded(text: str) -> dict:
+        async with sem:
+            return await _extract_chunk(text)
 
-        # Merge: dedup knowledge nodes by name, edge dedup by from/to/relation
-        result = {"knowledge_nodes": [], "problem_nodes": [], "edges": []}
-        seen_k = set()
-        seen_p = set()
-        seen_e = set()
-        for partial in partials:
-            for node in partial.get("knowledge_nodes", []):
-                key = node.get("name", "").strip().lower()
-                if key and key not in seen_k:
-                    seen_k.add(key)
-                    result["knowledge_nodes"].append(node)
-            for node in partial.get("problem_nodes", []):
-                key = node.get("name", "").strip().lower()
-                if key and key not in seen_p:
-                    seen_p.add(key)
-                    result["problem_nodes"].append(node)
-            for edge in partial.get("edges", []):
-                key = (edge.get("from", ""), edge.get("to", ""), edge.get("relation", ""))
-                if key not in seen_e and edge.get("from") and edge.get("to"):
-                    seen_e.add(key)
-                    result["edges"].append(edge)
+    partials = await asyncio.gather(*(_guarded(_chunk_text(cp)) for cp in chunks_pages))
 
-    # Assign real IDs (prefixed with doc_id to avoid collisions)
-    k_map = {}
-    for i, node in enumerate(result.get("knowledge_nodes", [])):
-        real_id = f"k_{doc_id}_{i:03d}"
-        k_map[node["id"]] = real_id
-        node["id"] = real_id
-        node["doc_id"] = doc_id
+    # ── Merge partials ──────────────────────────────────────────────────────────
+    # Each chunk's node ids are LLM-local (e.g. "k_001") and collide across chunks,
+    # so namespace them by (chunk_index, local_id) → real id before resolving edges.
+    result = {"knowledge_nodes": [], "problem_nodes": [], "edges": []}
+    k_name_to_id: dict[str, str] = {}        # normalized name → real knowledge id (dedup)
+    local_to_final: dict[tuple[int, object], str] = {}
+    k_counter = 0
+    p_counter = 0
 
-    p_map = {}
-    for i, node in enumerate(result.get("problem_nodes", [])):
-        real_id = f"p_{doc_id}_{i:03d}"
-        p_map[node["id"]] = real_id
-        node["id"] = real_id
-        node["doc_id"] = doc_id
-        # Map tests_knowledge names — these get resolved at merge time
+    for ci, partial in enumerate(partials):
+        for node in partial.get("knowledge_nodes", []):
+            name = node.get("name", "").strip()
+            if not name:
+                continue
+            local = node.get("id")
+            norm = name.lower()
+            if norm in k_name_to_id:
+                if local is not None:
+                    local_to_final[(ci, local)] = k_name_to_id[norm]
+                continue
+            real_id = f"k_{doc_id}_{k_counter:03d}"
+            k_counter += 1
+            node["id"] = real_id
+            node["doc_id"] = doc_id
+            k_name_to_id[norm] = real_id
+            if local is not None:
+                local_to_final[(ci, local)] = real_id
+            result["knowledge_nodes"].append(node)
 
-    # Map edge IDs
-    for edge in result.get("edges", []):
-        if edge["from"] in k_map:
-            edge["from"] = k_map[edge["from"]]
-        elif edge["from"] in p_map:
-            edge["from"] = p_map[edge["from"]]
-        if edge["to"] in k_map:
-            edge["to"] = k_map[edge["to"]]
-        elif edge["to"] in p_map:
-            edge["to"] = p_map[edge["to"]]
+        for node in partial.get("problem_nodes", []):
+            local = node.get("id")
+            real_id = f"p_{doc_id}_{p_counter:03d}"
+            p_counter += 1
+            node["id"] = real_id
+            node["doc_id"] = doc_id
+            if local is not None:
+                local_to_final[(ci, local)] = real_id
+            result["problem_nodes"].append(node)
 
-    # Resolve problem→knowledge edges by name matching (best-effort, will be merged later)
+    seen_e = set()
+    for ci, partial in enumerate(partials):
+        for edge in partial.get("edges", []):
+            f_id = local_to_final.get((ci, edge.get("from")))
+            t_id = local_to_final.get((ci, edge.get("to")))
+            if not f_id or not t_id:
+                continue
+            key = (f_id, t_id, edge.get("relation", ""))
+            if key in seen_e:
+                continue
+            seen_e.add(key)
+            result["edges"].append({**edge, "from": f_id, "to": t_id})
+
+    # Resolve problem→knowledge edges by name matching (best-effort, merged later)
     for node in result.get("problem_nodes", []):
         for kname in node.pop("tests_knowledge", []):
-            # Find closest knowledge node name match within the same doc
             for kn in result.get("knowledge_nodes", []):
                 if _name_overlap(kname, kn["name"]):
-                    result.setdefault("edges", []).append({
+                    result["edges"].append({
                         "from": node["id"],
                         "to": kn["id"],
                         "relation": "tests" if node["type"] == "exam" else "uses",

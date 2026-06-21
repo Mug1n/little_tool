@@ -1,6 +1,13 @@
 # 版本历史
 
-## v0.9.1 (2026-06-21)
+## v0.9.2 (2026-06-21)
+
+### 修复
+- **大文档图谱抽取被截断（整本书只覆盖前 ~30-60 页）**：`backend/graph.py` `extract_graph_for_doc` 原按字符切块且**硬上限 3 块**（≈ 前 5.8 万字符），200 页书等大文档的后 80%+ 内容根本不进图谱，骨架只反映开头。改为**按页分块、无块数上限**，全文都参与抽取。
+- **跨块节点 id 撞车（边接错）**：原多块合并时各块沿用 LLM 局部 id（如 `k_001`），不同块的同名局部 id 在 id 重分配时相互覆盖，导致边连到错误节点。改为按 `(块序号, 局部id)` 命名空间映射到真实 id 后再解析边，并按名称去重知识点、去重边。
+
+### 变更
+- **图谱分块对齐 TOC 章节 + 并发抽取**：`backend/graph.py` 新增 `GRAPH_CHUNK_SIZE=20000`、`GRAPH_CHUNK_CONCURRENCY=4`。分块时优先在 TOC 章节起始页（读取 `{doc_id}.json` 缓存的 `toc[].page`）断开，单块再受 `GRAPH_CHUNK_SIZE` 上限约束；无可用 TOC 时退化为纯按大小切（仍无块数上限）。各块用 `asyncio.Semaphore(4)` 限流并发抽取（原为串行），大文档抽取更快。重建路径（`/api/graph/rebuild`）会先删旧图谱缓存 + 重建 TOC，故已上传的大文档可在「图谱修复」面板重建以应用新分块。
 
 ### 新增
 - **数学公式渲染（KaTeX）**：`frontend/index.html` 引入 KaTeX 0.16.9 CSS/JS（cdnjs CDN）；`frontend/app.js` 新增 `renderMarkdownWithMath()`，在 `marked.parse` **之前**用占位符（`KXMATH{i}MATHKX`）保护 LaTeX 公式，解析完成后再用 `katex.renderToString` 渲染，避免 marked 把公式中的 `_`/`*`/`\\` 当作 markdown 语法破坏。支持 `$...$`、`$$...$$`、`\(...\)`、`\[...\]` 四种分隔符（行内/块级），渲染失败时降级为 `<code>` 原文。聊天气泡（`renderChatBubbleContent` 的正文与思考过程）与笔记预览（`renderMarkdownToPreview`）两处接入。
