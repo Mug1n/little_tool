@@ -289,8 +289,18 @@ def merge_graph(group: str) -> dict:
 
 # ── Query ─────────────────────────────────────────────────────────────────────
 
-def query_graph(query: str, hops: int = 1, group: str = "default") -> dict:
-    """Search graph for nodes matching query, return matched + N-hop neighbors."""
+def query_graph(query: str, hops: int = 1, group: str = "default",
+                node_kind: str = "all", brief: bool = False) -> dict:
+    """Search graph for nodes matching query, return matched + N-hop neighbors.
+
+    node_kind filters the returned nodes: "all" (default), "knowledge" (concepts only),
+    or "problem" (problems only). The BFS seed always uses all node types — a query like
+    "数字签名" matches the *concept*, and problems are reached via its tests/uses edges —
+    so node_kind="problem" means "give me every problem connected to this concept" and
+    raises the neighbor cap so a concept's full exam set comes back in one call.
+
+    brief=True strips heavy fields (content/solution_brief) from returned nodes, leaving
+    name/type/page/doc_id/section — use it when only navigation pointers are needed."""
     dirs = get_dirs(group)
     graph_path = dirs["index"].parent / "graph.json"
     if not graph_path.exists():
@@ -299,8 +309,24 @@ def query_graph(query: str, hops: int = 1, group: str = "default") -> dict:
     with open(graph_path, "r", encoding="utf-8") as f:
         graph = json.load(f)
 
-    all_nodes = {**graph.get("knowledge_nodes", {}), **graph.get("problem_nodes", {})}
+    k_nodes = graph.get("knowledge_nodes", {})
+    p_nodes = graph.get("problem_nodes", {})
+    all_nodes = {**k_nodes, **p_nodes}
     edges = graph.get("edges", [])
+
+    def _want(nid: str) -> bool:
+        if node_kind == "knowledge":
+            return nid in k_nodes
+        if node_kind == "problem":
+            return nid in p_nodes
+        return True
+
+    _BRIEF_KEEP = ("id", "name", "type", "page", "doc_id", "section")
+
+    def _project(node: dict) -> dict:
+        if not brief:
+            return node
+        return {k: node[k] for k in _BRIEF_KEEP if k in node}
 
     # Token-level matching in name, content, and section
     if _has_jieba:
@@ -321,16 +347,19 @@ def query_graph(query: str, hops: int = 1, group: str = "default") -> dict:
             scored.append((score, nid, node))
 
     scored.sort(key=lambda x: x[0], reverse=True)
+    # BFS seed always spans all node types so concept hits can reach their problems;
+    # node_kind only filters what's *returned*, below.
     matched_ids = set()
     matched_nodes = []
     top_unmatched = []
     for score, nid, node in scored[:10]:
         matched_ids.add(nid)
-        matched_nodes.append(node)
+        if _want(nid):
+            matched_nodes.append(_project(node))
     for score, nid, node in scored[10:20]:
         top_unmatched.append(node.get("name", ""))
 
-    if not matched_nodes:
+    if not matched_ids:
         hint = f"图谱中未找到与 '{query}' 相关的节点"
         if top_unmatched:
             hint += f"。相近节点：{', '.join(top_unmatched[:5])}"
@@ -356,19 +385,181 @@ def query_graph(query: str, hops: int = 1, group: str = "default") -> dict:
                 if neighbor_id not in visited:
                     visited.add(neighbor_id)
                     next_frontier.add(neighbor_id)
-                    neighbors.append({
-                        "node": all_nodes[neighbor_id],
-                        "edge": edge,
-                        "source_node_id": nid,
-                    })
+                    if _want(neighbor_id):
+                        neighbors.append({
+                            "node": _project(all_nodes[neighbor_id]),
+                            "edge": edge,
+                            "source_node_id": nid,
+                        })
         frontier = next_frontier
         if not frontier:
             break
 
+    # Reverse lookup (node_kind="problem") returns a concept's full exam set, so don't
+    # clip it to the default 30 the way a mixed neighborhood is clipped.
+    nb_limit = 100 if node_kind == "problem" else 30
     return {
         "matched": matched_nodes,
-        "neighbors": neighbors[:30],
+        "neighbors": neighbors[:nb_limit],
     }
+
+
+# ── LLM-based problem→knowledge linking (semantic, runs on the full graph) ────
+
+LINK_PROMPT = """你是知识图谱连边助手。下面给你一份【知识点清单】和一批【题目】。
+请判断每道题考察了清单中的哪些知识点。
+
+严格输出 JSON，不要任何额外文字：
+{
+  "links": [
+    {"problem_id": "题目ID", "knowledge": ["知识点名称", ...]}
+  ]
+}
+
+规则：
+- knowledge 里的名称必须严格来自【知识点清单】，逐字照抄，不要自创或改写。
+- 只选这道题真正考察/直接用到的核心知识点，通常 1-4 个；宁缺毋滥，不要把题目里偶然出现的词都列上。
+- 像"密钥""算法"这类过于宽泛、几乎每题都涉及的词，只有当它确实是这道题的考察重点时才选。
+- 题目若无明确考点（如纯客观题答案串），links 里可不包含它。
+
+【知识点清单】
+{KNOWLEDGE_LIST}
+
+【题目】
+{PROBLEMS}
+"""
+
+
+async def link_problems_llm(group: str, batch_size: int = 12) -> dict:
+    """Semantic problem→knowledge linking over the FULL group graph. Replaces text-
+    containment matching: feeds the LLM each problem plus the global concept-name list
+    and lets it judge what each problem tests. Returns stats incl. token usage."""
+    if not LLM_AVAILABLE:
+        return {"ok": False, "reason": "LLM 不可用"}
+
+    dirs = get_dirs(group)
+    graph_path = dirs["index"].parent / "graph.json"
+    if not graph_path.exists():
+        return {"ok": False, "reason": "图谱未建立"}
+
+    with open(graph_path, "r", encoding="utf-8") as f:
+        graph = json.load(f)
+    k_nodes = graph.get("knowledge_nodes", {})
+    p_nodes = graph.get("problem_nodes", {})
+    if not k_nodes or not p_nodes:
+        return {"ok": False, "reason": "缺少知识点或题目节点"}
+
+    # name → knowledge id (first occurrence wins, mirrors merge dedup)
+    name_to_id: dict[str, str] = {}
+    for kid, kn in k_nodes.items():
+        nm = kn.get("name", "").strip()
+        if nm and nm not in name_to_id:
+            name_to_id[nm] = kid
+    knowledge_list = "、".join(name_to_id.keys())
+
+    from .llm import get_text_client
+    client = get_text_client()
+
+    plist = list(p_nodes.items())
+    new_edges: list[dict] = []
+    prompt_tok = 0
+    completion_tok = 0
+    matched_problems = 0
+
+    for start in range(0, len(plist), batch_size):
+        batch = plist[start:start + batch_size]
+        prob_text = "\n".join(
+            f"[{pid}] {pn.get('name','')}：{pn.get('content','')[:120]}"
+            for pid, pn in batch
+        )
+        prompt = (LINK_PROMPT
+                  .replace("{KNOWLEDGE_LIST}", knowledge_list)
+                  .replace("{PROBLEMS}", prob_text))
+        try:
+            resp = await client.chat.completions.create(
+                model=OPENAI_MODEL,
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0.1,
+                max_tokens=OPENAI_MAX_TOKENS,
+            )
+        except Exception as e:
+            print(f"[连边] 批次 {start} 失败: {e}", file=sys.stderr, flush=True)
+            continue
+
+        if resp.usage:
+            prompt_tok += resp.usage.prompt_tokens or 0
+            completion_tok += resp.usage.completion_tokens or 0
+        parsed = _parse_json(resp.choices[0].message.content or "")
+        if not parsed:
+            continue
+
+        valid_pids = {pid for pid, _ in batch}
+        for link in parsed.get("links", []):
+            pid = link.get("problem_id", "")
+            if pid not in valid_pids:
+                continue
+            rel = "tests" if p_nodes[pid].get("type") == "exam" else "uses"
+            hit = False
+            for kname in link.get("knowledge", []):
+                kid = name_to_id.get(kname.strip())
+                if kid:
+                    new_edges.append({"from": pid, "to": kid, "relation": rel, "note": kname})
+                    hit = True
+            if hit:
+                matched_problems += 1
+
+    # Replace any existing problem-edge with the LLM verdict
+    pid_set = set(p_nodes)
+    kept = [e for e in graph.get("edges", [])
+            if not (e["from"] in pid_set or e["to"] in pid_set)]
+    graph["edges"] = kept + new_edges
+
+    with open(graph_path, "w", encoding="utf-8") as f:
+        json.dump(graph, f, ensure_ascii=False, indent=2)
+
+    return {
+        "ok": True,
+        "problems": len(p_nodes),
+        "matched_problems": matched_problems,
+        "new_edges": len(new_edges),
+        "prompt_tokens": prompt_tok,
+        "completion_tokens": completion_tok,
+        "total_tokens": prompt_tok + completion_tok,
+    }
+
+
+# ── Importance ranking ────────────────────────────────────────────────────────
+
+# Edge-type weights for knowledge-node importance. Exam linkage dominates: a concept
+# that has been tested is what a student should recall first. Prerequisite/derivation
+# edges (structural backbone) come next; generic relatedness counts least.
+EDGE_WEIGHTS = {
+    "tests": 3.0,      # exam problem → knowledge (highest: it was on a test)
+    "uses": 2.0,       # example/homework → knowledge
+    "precedes": 2.0,   # prerequisite chain
+    "derives": 2.0,    # derivation chain
+    "relates": 1.0,    # generic association
+    "contrasts": 1.0,  # easily-confused pair
+}
+
+
+def rank_knowledge(group: str) -> list[tuple[str, float]]:
+    """Rank knowledge nodes by weighted degree. Returns [(node_id, score)] desc."""
+    dirs = get_dirs(group)
+    graph_path = dirs["index"].parent / "graph.json"
+    if not graph_path.exists():
+        return []
+    with open(graph_path, "r", encoding="utf-8") as f:
+        graph = json.load(f)
+
+    k_nodes = graph.get("knowledge_nodes", {})
+    score: dict[str, float] = {nid: 0.0 for nid in k_nodes}
+    for edge in graph.get("edges", []):
+        w = EDGE_WEIGHTS.get(edge.get("relation", ""), 1.0)
+        for nid in (edge.get("from"), edge.get("to")):
+            if nid in score:
+                score[nid] += w
+    return sorted(score.items(), key=lambda x: -x[1])
 
 
 # ── Graph summary for system prompt ──────────────────────────────────────────
@@ -390,15 +581,10 @@ def get_graph_summary(group: str, top_n: int = 10) -> dict:
     if not k_nodes and not p_nodes:
         return {"exists": False}
 
-    # Count degree per knowledge node
-    degree: dict[str, int] = {nid: 0 for nid in k_nodes}
-    for edge in edges:
-        for nid in (edge.get("from"), edge.get("to")):
-            if nid in degree:
-                degree[nid] += 1
-
-    top_nodes = sorted(degree.items(), key=lambda x: -x[1])[:top_n]
-    top_names = [k_nodes[nid]["name"] for nid, _ in top_nodes if nid in k_nodes]
+    # Top knowledge by weighted degree (exam linkage weighted highest), same ranking
+    # the skeleton uses, so 概要 and 骨架 agree on what counts as "core".
+    ranked = rank_knowledge(group)
+    top_names = [k_nodes[nid]["name"] for nid, _ in ranked[:top_n] if nid in k_nodes]
 
     return {
         "exists": True,
@@ -411,11 +597,17 @@ def get_graph_summary(group: str, top_n: int = 10) -> dict:
 
 # ── Graph skeleton for system prompt ─────────────────────────────────────────
 
-def get_graph_skeleton(group: str, max_nodes: int = 300) -> str:
+def get_graph_skeleton(group: str, max_nodes: int = 300, assoc_top_n: int = 50) -> str:
     """Return a compact text outline of the knowledge system: concept names grouped
     by document → section. Names only (no content), so the LLM sees the whole
     structure upfront and can jump straight to read_pages instead of repeatedly
-    calling query_graph/search to discover what exists."""
+    calling query_graph/search to discover what exists.
+
+    For the top `assoc_top_n` concepts (by weighted degree), append their associations
+    inline — related exam-problem pages and prerequisite/related concept names — so the
+    model can "recall" the knowledge web for core concepts without any tool call. This
+    is the pre-loaded associative layer; non-core concepts stay as bare names to bound
+    token cost (option C)."""
     dirs = get_dirs(group)
     graph_path = dirs["index"].parent / "graph.json"
     if not graph_path.exists():
@@ -427,18 +619,52 @@ def get_graph_skeleton(group: str, max_nodes: int = 300) -> str:
     k_nodes = graph.get("knowledge_nodes", {})
     if not k_nodes:
         return ""
+    p_nodes = graph.get("problem_nodes", {})
+    edges = graph.get("edges", [])
+
+    # Top-N core concepts get inline associations; build their adjacency only.
+    assoc_ids = {nid for nid, _ in rank_knowledge(group)[:assoc_top_n]}
+    exam_pages: dict[str, set[int]] = {nid: set() for nid in assoc_ids}
+    related: dict[str, list[str]] = {nid: [] for nid in assoc_ids}
+    if assoc_ids:
+        for edge in edges:
+            rel = edge.get("relation", "")
+            f_, t_ = edge.get("from"), edge.get("to")
+            for nid, other in ((f_, t_), (t_, f_)):
+                if nid not in assoc_ids:
+                    continue
+                if rel in ("tests", "uses") and other in p_nodes:
+                    pg = p_nodes[other].get("page", 0) or 0
+                    if pg:
+                        exam_pages[nid].add(pg)
+                elif rel in ("precedes", "derives", "relates") and other in k_nodes:
+                    nm = k_nodes[other].get("name", "")
+                    if nm and nm not in related[nid]:
+                        related[nid].append(nm)
+
+    def _assoc_suffix(nid: str) -> str:
+        if nid not in assoc_ids:
+            return ""
+        parts = []
+        pages = sorted(exam_pages.get(nid, set()))[:6]
+        if pages:
+            parts.append("考题p." + ",".join(str(p) for p in pages))
+        rel_names = related.get(nid, [])[:5]
+        if rel_names:
+            parts.append("↔" + "、".join(rel_names))
+        return "[" + " ".join(parts) + "]" if parts else ""
 
     # Group knowledge node names by doc_id → section, preserving page for navigation
     from .indexer import get_map
     map_data = get_map(group) or []
     doc_names = {d["doc_id"]: d["filename"] for d in map_data}
 
-    grouped: dict[str, dict[str, list[tuple[int, str]]]] = {}
-    for node in k_nodes.values():
+    grouped: dict[str, dict[str, list[tuple[int, str, str]]]] = {}
+    for nid, node in k_nodes.items():
         did = node.get("doc_id", "?")
         section = node.get("section", "") or "（未分章）"
         page = node.get("page", 0) or 0
-        grouped.setdefault(did, {}).setdefault(section, []).append((page, node.get("name", "")))
+        grouped.setdefault(did, {}).setdefault(section, []).append((page, node.get("name", ""), nid))
 
     lines = []
     count = 0
@@ -451,18 +677,24 @@ def get_graph_skeleton(group: str, max_nodes: int = 300) -> str:
         for section, items in sections.items():
             items.sort(key=lambda x: x[0])
             names = []
-            for page, name in items:
+            for page, name, nid in items:
                 if count >= max_nodes:
                     truncated = True
                     break
-                names.append(f"{name}(p.{page})" if page else name)
+                label = f"{name}(p.{page})" if page else name
+                suffix = _assoc_suffix(nid)
+                if suffix:
+                    label += " " + suffix
+                names.append(label)
                 count += 1
             if names:
                 lines.append(f"  {section}: " + "、".join(names))
             if truncated:
                 break
 
-    skeleton = "\n".join(lines)
+    header = ("（核心概念后用 [考题p.X=相关考题页码 ↔关联/前置概念] 标注，"
+              "可据此直接联想，无需检索）\n")
+    skeleton = header + "\n".join(lines)
     if truncated:
         skeleton += f"\n（知识点过多，仅列出前 {max_nodes} 个，其余用 query_graph 检索）"
     return skeleton

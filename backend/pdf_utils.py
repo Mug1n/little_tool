@@ -94,12 +94,31 @@ def _enrich_toc_with_snippets(toc: list[dict], pages: list[dict]) -> list[dict]:
 
 
 def extract_text_with_ocr(filepath: str, cache_dir: Path, doc_id: str) -> list[dict]:
-    """Extract text per page, falling back to OCR if pypdf returns all empty."""
+    """Extract text per page, falling back to OCR if pypdf returns all empty.
+    Text-layer results are cached to cache_dir/{doc_id}_text.json so repeated
+    search/read_pages calls don't re-parse the whole PDF each time. Image-type
+    PDFs (no text layer) go through ocr_pdf, which has its own _ocr.json cache."""
+    text_cache = cache_dir / f"{doc_id}_text.json"
+    if text_cache.exists():
+        try:
+            with open(text_cache, "r", encoding="utf-8") as f:
+                cached = json.load(f)
+            return [
+                {"page_num": int(k), "text": v, "char_count": len(v)}
+                for k, v in sorted(cached.items(), key=lambda x: int(x[0]))
+            ]
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            text_cache.unlink()
+
     pages = extract_text_from_pdf(filepath)
     total_chars = sum(p["char_count"] for p in pages)
     if total_chars == 0:
         from .ocr import ocr_pdf
-        pages = ocr_pdf(filepath, cache_dir, doc_id)
+        return ocr_pdf(filepath, cache_dir, doc_id)
+
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    with open(text_cache, "w", encoding="utf-8") as f:
+        json.dump({str(p["page_num"]): p["text"] for p in pages}, f, ensure_ascii=False)
     return pages
 
 

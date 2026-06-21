@@ -1,5 +1,25 @@
 # 版本历史
 
+## v0.9.0 (2026-06-21)
+
+### 新增
+- **题目→知识点语义连边（图谱"联想能力"落地）**：`backend/graph.py` 新增 `link_problems_llm(group, batch_size=12)`，在**完整合并图谱**上分批把"题目 + 全局知识点名清单"交给 LLM，由其判断每道题考察哪些知识点，重建 `tests`（考试题）/`uses`（作业/例题）边。取代此前的同文档名字匹配——原方案下试卷文档只产题目不产知识点，导致 305 个题目节点全部成为孤岛（0 条边）。密码学组实测：289/305 题连上、Top20 全为真考点（LFSR、ElGamal、抗碰撞…），一次性约 18.6 万 token。
+- **加权度数重要性排序**：`backend/graph.py` 新增 `EDGE_WEIGHTS` 与 `rank_knowledge(group)`，按边类型加权计算知识点重要性（`tests`=3 最高，`uses`/`precedes`/`derives`=2，`relates`/`contrasts`=1）。考过的概念排序最靠前，解决纯度数下"密钥"等通用词被无差别连边而霸榜的噪声问题。
+- **核心概念预装联想（骨架方案 C）**：`get_graph_skeleton()` 新增 `assoc_top_n=50` 参数，对加权排行 Top-N 的核心概念在骨架内联标注 `[考题p.X ↔关联/前置概念]`（考题页码 + precedes/derives/relates 概念名），其余概念仅列名字。模型开局即"认识"核心概念的知识网，约 2.7K token（较纯名字骨架 +30%），避免全量联想（~9.5K token）的长上下文注意力稀释。
+
+### 变更
+- **入库/重建自动连边**：`backend/main.py` 上传流程（`_stream`）与 `/api/graph/rebuild` 在 `merge_graph` 后，若图谱含题目节点则自动 await `link_problems_llm`，并 yield `linking` 进度事件。追加讲义后旧题目会重新连上新概念。新增 `_load_graph(group)` 读取连边后的图谱（不能再 `merge_graph`，否则覆盖语义边）。
+- **图谱概要口径对齐**：`get_graph_summary` 的 `top_knowledge` 改用 `rank_knowledge` 加权结果，与骨架核心概念判定一致。
+- **query_graph 反查考题 + 返回控噪**：`backend/graph.py` `query_graph()` 新增 `node_kind`（all/knowledge/problem）与 `brief` 参数。`node_kind='problem'` 以概念名作种子、顺 `tests`/`uses` 边反查该概念关联的全部考题（题目邻居上限放宽至 100，不再被默认 30 截断），模型一次取回整组带正文的题目，省去逐子词反复查询；`brief=True` 仅返回名称/页码等导航字段、省略题目正文与解法以节省篇幅。BFS 种子仍跨全类型（保证概念命中可达其题目），`node_kind` 只过滤返回。`backend/llm.py` 同步更新 query_graph 工具定义与执行传参。
+
+## v0.8.1 (2026-06-21)
+
+### 修复
+- **复杂问题被轮次上限截断（软刹车未生效）**：`backend/llm.py` `chat_stream()` 中 v0.8.0 引入的 `force_answer` 软刹车实为死代码——变量初始化为 `False` 后再无任何位置将其置 `True`，真正限制工具调用的仍是硬轮次上限（问答 10 / 编辑 15）。导致正当需要多步检索的复杂问题撞满轮次、走到「已达到最大工具调用轮次」而无答案输出。
+  - 修复：循环每轮工具执行后，当 `duplicate_hits >= 3`（累计重复/全已读调用）才置 `force_answer = True`，下一轮撤掉 tools 强制作答。限制因素由"轮数"改为"重复度"。
+  - 配套：`max_turns` 上调为问答 20 / 编辑 30，仅作安全上限；无重复的真实探索不再被截断。system prompt 的「工具调用预算」小节改写为「工具调用约定」，说明复杂问题可多次检索、仅重复查询会被打断。
+- **撞满轮次必出回答（兜底作答）**：`chat_stream()` 循环结束处原先只输出"已达到最大工具调用轮次"警告便 `done`，用户拿不到答案。改为：轮次用尽后撤掉 tools 再请求一次 LLM，强制其基于已有工具结果直接作答。同时覆盖 `duplicate_hits` 在最后一轮才达阈值（`force_answer` 已置位但循环已结束）的边界情况。
+
 ## v0.8.0 (2026-06-20)
 
 ### 修复

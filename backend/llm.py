@@ -87,12 +87,14 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "query_graph",
-            "description": "首选检索工具。在知识图谱中按概念名/内容/章节搜索知识点和题目节点，返回匹配节点及其 page/doc_id。用返回的页码配合 read_pages() 定位原文。也支持多跳查询跨文档关系。",
+            "description": "首选检索工具。在知识图谱中按概念名/内容/章节搜索知识点和题目节点，返回匹配节点（含题目正文/解法）及其 page/doc_id。也支持多跳查询跨文档关系。要查『某知识点考过哪些题』时，用概念名作 query 并设 node_kind='problem'，可一次取回该概念关联的全部考题，无需逐题再查。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "要查询的概念名或关键词"},
                     "hops": {"type": "integer", "description": "跳数，1=直接邻居，2=邻居的邻居。默认1"},
+                    "node_kind": {"type": "string", "enum": ["all", "knowledge", "problem"], "description": "返回节点类型：all=全部(默认)，knowledge=只要知识点，problem=只要题目(反查某概念的全部考题时用)"},
+                    "brief": {"type": "boolean", "description": "true 时只返回名称/页码等导航字段，省略题目正文与解法，节省篇幅。默认 false"},
                 },
                 "required": ["query"],
             },
@@ -253,11 +255,14 @@ async def chat_stream(
     }
     system_content += f"\n\n当前模式：{mode_hints.get(mode, mode_hints['qa'])}"
 
-    # Tell the agent its tool-call budget — edit mode needs more rounds (read→search→edit→verify)
-    max_turns = 15 if mode == "edit" else 10
+    # No functional cap on tool calls — the limiter is *lack of progress*, not turn count
+    # (see duplicate_hits / result_fingerprints / force_answer). This number is only a
+    # runaway safety net so a pathological loop can't hang the request forever; genuine
+    # multi-step exploration on a complex question is never cut off by it.
+    max_turns = 60 if mode == "edit" else 40
     system_content += (
-        f"\n\n【工具调用预算】你最多可进行 {max_turns} 轮工具调用，超出后对话将被强制结束。"
-        f"请合理规划检索步骤，优先用最少的轮次定位答案，避免重复或无效查询。"
+        f"\n\n【工具调用约定】请合理规划检索步骤，优先用最少的轮次定位答案。"
+        f"复杂问题可以多次检索，但不要重复或无效查询——无进展的重复检索会被打断并要求你直接作答。"
     )
 
     # Filter tools by mode
@@ -271,8 +276,10 @@ async def chat_stream(
     # Tool calling loop
     tool_cache: dict[str, str] = {}  # (name + args) → result, dedup identical calls
     seen_pages: dict[str, set[int]] = {}  # doc_id → pages already returned by read_pages
+    result_fingerprints: set[str] = set()  # raw search/query_graph results seen this convo
     duplicate_hits = 0  # count repeated identical/already-read calls
     force_answer = False  # set when repeats pile up → next turn drops tools to force an answer
+
     for turn in range(max_turns):
         # Refresh the "already-read" map so the model knows—before calling—what it has read,
         # cutting repeat read_pages requests at the source rather than only filtering them after.
@@ -415,6 +422,8 @@ async def chat_stream(
                         fn_args.get("query", ""),
                         fn_args.get("hops", 1),
                         group,
+                        node_kind=fn_args.get("node_kind", "all"),
+                        brief=fn_args.get("brief", False),
                     ), ensure_ascii=False)
                 elif fn_name == "list_notes":
                     dirs = get_dirs(group)
@@ -447,30 +456,39 @@ async def chat_stream(
                 elif fn_name == "view_page_image":
                     doc_id_val = fn_args.get("doc_id", "")
                     page_val = fn_args.get("page", 1)
-                    async def _do_view():
-                        from .indexer import _load_manifest
-                        manifest = _load_manifest(group)
-                        if doc_id_val in manifest["documents"]:
-                            filepath = manifest["documents"][doc_id_val]["file_path"]
-                            from .ocr import render_page_to_base64
-                            b64_url = render_page_to_base64(filepath, page_val)
-                            if b64_url:
-                                vl_result = await vision_analyze(
-                                    [b64_url],
-                                    "请详细描述这一页的内容，提取所有文字、公式、图表信息。用中文回答。",
-                                    group=group,
-                                )
-                                return json.dumps({
-                                    "type": "page_analysis",
-                                    "doc_id": doc_id_val,
-                                    "page": page_val,
-                                    "analysis": vl_result,
-                                }, ensure_ascii=False)
+                    # Disk cache: a page image's VL analysis is stable, so persist it
+                    # across conversations — VL calls cost ~20s/page, the biggest latency sink.
+                    vl_cache = get_dirs(group)["index"] / f"{doc_id_val}_p{page_val}_vl.json"
+                    if vl_cache.exists():
+                        result = vl_cache.read_text(encoding="utf-8")
+                        print(f"  ✓ view_page_image (disk cache) {doc_id_val} p{page_val}", file=sys.stderr, flush=True)
+                    else:
+                        async def _do_view():
+                            from .indexer import _load_manifest
+                            manifest = _load_manifest(group)
+                            if doc_id_val in manifest["documents"]:
+                                filepath = manifest["documents"][doc_id_val]["file_path"]
+                                from .ocr import render_page_to_base64
+                                b64_url = render_page_to_base64(filepath, page_val)
+                                if b64_url:
+                                    vl_result = await vision_analyze(
+                                        [b64_url],
+                                        "请详细描述这一页的内容，提取所有文字、公式、图表信息。用中文回答。",
+                                        group=group,
+                                    )
+                                    return json.dumps({
+                                        "type": "page_analysis",
+                                        "doc_id": doc_id_val,
+                                        "page": page_val,
+                                        "analysis": vl_result,
+                                    }, ensure_ascii=False)
+                                else:
+                                    return json.dumps({"error": "无法渲染页面图片"})
                             else:
-                                return json.dumps({"error": "无法渲染页面图片"})
-                        else:
-                            return json.dumps({"error": f"文档 {doc_id_val} 不存在"})
-                    result = await asyncio.wait_for(_do_view(), timeout=60)
+                                return json.dumps({"error": f"文档 {doc_id_val} 不存在"})
+                        result = await asyncio.wait_for(_do_view(), timeout=60)
+                        if not result.startswith('{"error"'):
+                            vl_cache.write_text(result, encoding="utf-8")
                 elif fn_name == "edit_note":
                     lines = note_state["note"].split('\n') if note_state["note"] else []
                     action = fn_args.get("action", "append")
@@ -516,6 +534,17 @@ async def chat_stream(
                 if fn_name == "read_pages" and "此前已读取过" in result:
                     duplicate_hits += 1
                     print(f"  ⊘ read_pages (all seen, dup#{duplicate_hits})", file=sys.stderr, flush=True)
+                # Result-fingerprint check: a search/query_graph call with *different* args but an
+                # identical payload means the model reworded its query yet learned nothing new.
+                # cache_key dedup misses this (args differ); comparing the raw result catches it.
+                elif fn_name in ("search", "query_graph"):
+                    if result in result_fingerprints:
+                        duplicate_hits += 1
+                        print(f"  ⊘ {fn_name} (same result, dup#{duplicate_hits})", file=sys.stderr, flush=True)
+                    else:
+                        result_fingerprints.add(result)
+                        preview = result[:120].replace('\n', ' ') + ('...' if len(result) > 120 else '')
+                        print(f"  ✓ {fn_name} → {preview}", file=sys.stderr, flush=True)
                 else:
                     preview = result[:120].replace('\n', ' ') + ('...' if len(result) > 120 else '')
                     print(f"  ✓ {fn_name} → {preview}", file=sys.stderr, flush=True)
@@ -527,11 +556,41 @@ async def chat_stream(
                 "content": result,
             })
 
+        # Soft brake trigger: the limiter is repetition, NOT turn count. If the model
+        # keeps re-issuing identical/already-read calls it's looping, so flip force_answer
+        # to drop tools next turn and make it answer. Genuine non-repeating exploration is
+        # never capped here — that's what lets complex questions keep digging.
+        if duplicate_hits >= 3:
+            force_answer = True
+
         # Heartbeat so client knows we're still working
         yield _sse({"type": "heartbeat", "turn": turn + 1})
 
-    # max_turns reached — model requested more tools but limit hit
-    yield _sse({"type": "text", "content": "\n\n> ⚠ 已达到最大工具调用轮次，对话结束。"})
+    # max_turns reached without the model ever producing a final answer. Rather than leaving
+    # the user with just a warning, do one last tools-off pass so the model MUST answer from
+    # whatever it has already gathered. This also covers the edge case where duplicate_hits
+    # only hit the threshold on the final loop iteration (force_answer set but loop already ended).
+    print(f"[chat] max_turns({max_turns}) reached → forcing a final answer", file=sys.stderr, flush=True)
+    full_messages[0]["content"] = (
+        base_system_content
+        + "\n\n【重要】检索轮次已用尽。请立即基于上文工具结果直接作答，不要再调用任何工具。"
+          "若信息不足，就如实说明并给出基于现有材料的最佳回答。"
+    )
+    final_stream = await client.chat.completions.create(
+        model=OPENAI_MODEL,
+        messages=full_messages,
+        tools=None,
+        max_tokens=OPENAI_MAX_TOKENS,
+        stream=True,
+    )
+    async for chunk in final_stream:
+        if not chunk.choices:
+            continue
+        delta = chunk.choices[0].delta
+        if getattr(delta, "reasoning_content", None):
+            yield _sse({"type": "reasoning", "content": delta.reasoning_content})
+        if delta.content:
+            yield _sse({"type": "text", "content": delta.content})
     yield _sse({"type": "done"})
 
 

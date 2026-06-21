@@ -16,7 +16,7 @@ from .config import (
     DEFAULT_GROUP, get_dirs, ensure_dirs, list_groups,
 )
 from .pdf_utils import extract_text_from_pdf, build_toc_map
-from .graph import extract_graph_for_doc, merge_graph, query_graph
+from .graph import extract_graph_for_doc, merge_graph, query_graph, link_problems_llm
 
 app = FastAPI(title="Study Assistant")
 
@@ -71,6 +71,15 @@ def _save_manifest(group: str, m: dict) -> None:
     dirs = ensure_dirs(group)
     with open(dirs["manifest"], "w", encoding="utf-8") as f:
         json.dump(m, f, ensure_ascii=False, indent=2)
+
+
+def _load_graph(group: str) -> dict:
+    """Load the merged group graph (after link_problems_llm has written its edges)."""
+    graph_path = get_dirs(group)["index"].parent / "graph.json"
+    if not graph_path.exists():
+        return {"knowledge_nodes": {}, "problem_nodes": {}, "edges": []}
+    with open(graph_path, "r", encoding="utf-8") as f:
+        return json.load(f)
 
 
 # ── Upload ────────────────────────────────────────────────────────────────────
@@ -137,6 +146,10 @@ async def upload_pdf(
                 )
                 if doc_graph:
                     merged = merge_graph(group)
+                    if merged.get("problem_nodes"):
+                        yield evt({"step": "linking", "filename": filename})
+                        await link_problems_llm(group)
+                        merged = _load_graph(group)
                     k_count = len(merged.get("knowledge_nodes", {}))
                     p_count = len(merged.get("problem_nodes", {}))
                     e_count = len(merged.get("edges", []))
@@ -191,11 +204,12 @@ def api_move_document(doc_id: str, body: DocMoveRequest, group: str = Query(DEFA
     dst_dirs = ensure_dirs(target)
     info = src_manifest["documents"][doc_id]
 
-    # Move associated files: PDF, page/TOC cache, per-doc graph cache, OCR cache
+    # Move associated files: PDF, page/TOC cache, per-doc graph cache, text+OCR cache
     moves = [
         (src_dirs["pdf"] / f"{doc_id}.pdf", dst_dirs["pdf"] / f"{doc_id}.pdf"),
         (src_dirs["index"] / f"{doc_id}.json", dst_dirs["index"] / f"{doc_id}.json"),
         (src_dirs["index"] / f"{doc_id}_graph.json", dst_dirs["index"] / f"{doc_id}_graph.json"),
+        (src_dirs["index"] / f"{doc_id}_text.json", dst_dirs["index"] / f"{doc_id}_text.json"),
         (src_dirs["index"] / f"{doc_id}_ocr.json", dst_dirs["index"] / f"{doc_id}_ocr.json"),
     ]
     for src, dst in moves:
@@ -226,11 +240,12 @@ def api_delete_document(doc_id: str, group: str = Query(DEFAULT_GROUP)):
         raise HTTPException(404, "Document not found")
 
     dirs = get_dirs(group)
-    # Remove associated files: PDF, page/TOC cache, per-doc graph cache, OCR cache
+    # Remove associated files: PDF, page/TOC cache, per-doc graph cache, text+OCR cache
     for p in (
         dirs["pdf"] / f"{doc_id}.pdf",
         dirs["index"] / f"{doc_id}.json",
         dirs["index"] / f"{doc_id}_graph.json",
+        dirs["index"] / f"{doc_id}_text.json",
         dirs["index"] / f"{doc_id}_ocr.json",
     ):
         if p.exists():
@@ -550,6 +565,10 @@ async def api_graph_rebuild(request: Request, group: str = Query(DEFAULT_GROUP))
         # Merge all graphs
         yield _sse({"step": "merging"})
         merged = merge_graph(group)
+        if merged.get("problem_nodes") and LLM_AVAILABLE:
+            yield _sse({"step": "linking"})
+            await link_problems_llm(group)
+            merged = _load_graph(group)
         k_count = len(merged.get("knowledge_nodes", {}))
         p_count = len(merged.get("problem_nodes", {}))
         e_count = len(merged.get("edges", []))
