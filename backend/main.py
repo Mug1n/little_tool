@@ -20,6 +20,9 @@ from .graph import extract_graph_for_doc, merge_graph, query_graph, link_problem
 
 app = FastAPI(title="Study Assistant")
 
+# Keep only the N most recent .bak files per note (auto-save makes them pile up)
+MAX_NOTE_BACKUPS = 10
+
 
 def _sse(data: dict) -> str:
     return f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
@@ -355,6 +358,17 @@ class NoteWriteRequest(BaseModel):
     original_content: str | None = None
 
 
+def _prune_note_backups(backup_dir: Path, prefix: str) -> None:
+    """Delete all but the newest MAX_NOTE_BACKUPS backups for one note."""
+    backups = sorted(
+        backup_dir.glob(f"{prefix}.*.bak"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    for old in backups[MAX_NOTE_BACKUPS:]:
+        old.unlink(missing_ok=True)
+
+
 @app.post("/api/notes/{name:path}")
 async def write_note(name: str, body: NoteWriteRequest, group: str = Query(DEFAULT_GROUP)):
     dirs = get_dirs(group)
@@ -365,8 +379,10 @@ async def write_note(name: str, body: NoteWriteRequest, group: str = Query(DEFAU
     note_path.parent.mkdir(parents=True, exist_ok=True)
 
     if note_path.exists():
-        backup_name = f"{name.replace('/', '_')}.{int(time.time())}.bak"
+        prefix = name.replace("/", "_")
+        backup_name = f"{prefix}.{int(time.time())}.bak"
         shutil.copy2(note_path, dirs["backup"] / backup_name)
+        _prune_note_backups(dirs["backup"], prefix)
 
     with open(note_path, "w", encoding="utf-8") as f:
         f.write(body.content)

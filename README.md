@@ -89,7 +89,7 @@ little_tool/
 
 ## 笔记编辑器 (Markdown)
 
-笔记编辑器基于 [marked.js](https://github.com/markedjs/marked) v14.1.4，支持标准 GFM (GitHub Flavored Markdown) 语法。
+笔记编辑器基于 [marked.js](https://github.com/markedjs/marked) v14.1.4，支持标准 GFM (GitHub Flavored Markdown) 语法，并通过 [KaTeX](https://katex.org/) v0.16.9 渲染 LaTeX 数学公式。
 
 ### 支持的语法
 
@@ -109,6 +109,10 @@ little_tool/
 | 链接 | `[文字](url)` |
 | 图片 | `![alt](path)` |
 | 分割线 | `---` |
+| 行内公式 | `$E=mc^2$` 或 `\(E=mc^2\)` |
+| 块级公式 | `$$\int_a^b f(x)\,dx$$` 或 `\[...\]` |
+
+> 公式在 markdown 解析前以占位符保护，避免下划线/星号/反斜杠被当作 markdown 语法破坏；聊天回答与笔记预览均支持。
 
 ### 项目特有用法
 
@@ -120,6 +124,7 @@ little_tool/
   > 选中的文字内容...
   ```
 - **AI 归纳插入**：AI 生成的结构化笔记可一键插入到编辑器光标处；编辑模式下 AI 还可直接改写当前笔记（实时同步）
+- **自动保存**：停止输入约 1.5 秒后静默保存（状态栏提示「✓ 已自动保存」）；切换笔记/分组、新建笔记前自动落盘当前内容，关闭页面时用 `sendBeacon` 兜底保存，无需手动点保存（`Ctrl+S` 仍可手动保存）。每次保存生成 `.bak` 备份，每个笔记仅保留最近 10 份
 
 ### 编辑器视图模式
 

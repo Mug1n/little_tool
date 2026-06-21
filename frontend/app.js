@@ -1,4 +1,4 @@
-/* global pdfjsLib, marked */
+/* global pdfjsLib, marked, katex */
 
 // ── Config ───────────────────────────────────────────────────────────────────
 const API = 'http://127.0.0.1:8765';
@@ -23,6 +23,8 @@ const state = {
   isCropping: false,
   screenshotCache: [],  // [{path, url, timestamp}]
   screenshotDropdown: null,
+  noteDirty: false,
+  autoSaveTimer: null,
 };
 
 // ── DOM refs ─────────────────────────────────────────────────────────────────
@@ -573,13 +575,9 @@ async function sendMessage() {
             renderChatBubbleContent(bubble, bubble._content, bubble._reasoning);
             dom.chatMessages.parentElement?.scrollTo(0, dom.chatMessages.scrollHeight);
           } else if (data.type === 'tool_call') {
-            bubble._lastTool = addChatBubble('system', `🔧 调用工具: ${data.name}(${JSON.stringify(data.args)})`);
+            console.log(`🔧 调用工具: ${data.name}(${JSON.stringify(data.args)})`);
           } else if (data.type === 'tool_result') {
-            if (bubble._lastTool) {
-              const status = data.ok ? '✓' : '✗';
-              const color = data.ok ? 'var(--accent)' : 'var(--warn)';
-              bubble._lastTool.innerHTML = bubble._lastTool.innerHTML.replace('🔧', `<span style="color:${color}">${status}</span>`);
-            }
+            console.log(`${data.ok ? '✓' : '✗'} ${data.name}`);
           } else if (data.type === 'note_update') {
             dom.mdEditor.value = data.content;
             if (dom.mdViewMode.value !== 'edit') {
@@ -616,11 +614,11 @@ function renderChatBubbleContent(div, content, reasoning) {
   // DeepSeek thinking: collapsible reasoning block
   let reasoningHtml = '';
   if (reasoning) {
-    reasoningHtml = `<details class="reasoning-block"><summary>思考过程</summary><div class="reasoning-content">${marked.parse(reasoning)}</div></details>`;
+    reasoningHtml = `<details class="reasoning-block"><summary>思考过程</summary><div class="reasoning-content">${renderMarkdownWithMath(reasoning)}</div></details>`;
   }
 
   // Parse markdown and citation links
-  let html = reasoningHtml + marked.parse(content);
+  let html = reasoningHtml + renderMarkdownWithMath(content);
 
   // Make citation links clickable
   html = html.replace(/\[来源:\s*(.+?)\s*p\.(\d+)\]/g, (_, filename, page) => {
@@ -668,8 +666,36 @@ function rewriteAssetUrls(html) {
   );
 }
 
+// Parse markdown while protecting LaTeX math from markdown mangling.
+// Math spans are stashed behind placeholders before marked runs, then
+// rendered with KaTeX afterwards so marked can't eat `_`, `*`, `\\`, etc.
+function renderMarkdownWithMath(mdText) {
+  const math = [];
+  const stash = (expr, display) => {
+    math.push({ expr: expr.trim(), display });
+    return `KXMATH${math.length - 1}MATHKX`;
+  };
+  let t = mdText;
+  t = t.replace(/\$\$([\s\S]+?)\$\$/g, (_, e) => stash(e, true));
+  t = t.replace(/\\\[([\s\S]+?)\\\]/g, (_, e) => stash(e, true));
+  t = t.replace(/\\\(([\s\S]+?)\\\)/g, (_, e) => stash(e, false));
+  t = t.replace(/(?<!\\)\$(?!\$)([^\n$]+?)(?<!\\)\$/g, (_, e) => stash(e, false));
+
+  let html = marked.parse(t);
+  html = html.replace(/KXMATH(\d+)MATHKX/g, (_, i) => {
+    const m = math[+i];
+    if (!m) return '';
+    try {
+      return katex.renderToString(m.expr, { displayMode: m.display, throwOnError: false });
+    } catch (_) {
+      return `<code>${escAttr(m.expr)}</code>`;
+    }
+  });
+  return html;
+}
+
 function renderMarkdownToPreview(mdText) {
-  dom.mdPreview.innerHTML = rewriteAssetUrls(marked.parse(mdText));
+  dom.mdPreview.innerHTML = rewriteAssetUrls(renderMarkdownWithMath(mdText));
 }
 
 function findDocByFilename(filename) {
@@ -699,15 +725,16 @@ async function loadNote() {
   try {
     const r = await fetch(`${API}/api/notes/${state.notePath}?group=${encodeURIComponent(state.group)}`);
     const data = await r.json();
-    if (data.exists) {
-      dom.mdEditor.value = data.content;
-    }
+    dom.mdEditor.value = data.exists ? data.content : '';
+    state.noteDirty = false;
+    clearTimeout(state.autoSaveTimer);
   } catch (e) {
     console.error('Load note failed', e);
   }
 }
 
-dom.noteSelector.addEventListener('change', () => {
+dom.noteSelector.addEventListener('change', async () => {
+  await flushAutoSave();   // save current note before switching away
   state.notePath = dom.noteSelector.value;
   loadNote();
 });
@@ -738,6 +765,7 @@ async function loadNoteList() {
 $('#btn-new-note').addEventListener('click', async () => {
   const name = prompt('笔记文件名:', 'note.md');
   if (!name) return;
+  await flushAutoSave();   // save current note before creating a new one
   state.notePath = name.endsWith('.md') ? name : name + '.md';
   dom.mdEditor.value = '';
   await saveNote();
@@ -761,14 +789,16 @@ $('#btn-rename-note').addEventListener('click', async () => {
 
 $('#btn-delete-note').addEventListener('click', async () => {
   if (!confirm(`确定删除 ${state.notePath}？`)) return;
+  state.noteDirty = false;          // don't let a pending auto-save re-create it
+  clearTimeout(state.autoSaveTimer);
   await fetch(`${API}/api/notes/${state.notePath}?group=${encodeURIComponent(state.group)}`, { method: 'DELETE' });
   dom.mdEditor.value = '';
   await loadNoteList();
   loadNote();
 });
 
-$('#btn-save-note').addEventListener('click', saveNote);
-async function saveNote() {
+$('#btn-save-note').addEventListener('click', () => saveNote());
+async function saveNote(auto = false) {
   const content = dom.mdEditor.value;
   const status = $('#note-status');
   try {
@@ -778,12 +808,42 @@ async function saveNote() {
       body: JSON.stringify({ content, mode: 'append' }),
     });
     await r.json();
-    status.textContent = '✓ 已保存';
+    state.noteDirty = false;
+    status.textContent = auto ? '✓ 已自动保存' : '✓ 已保存';
     setTimeout(() => status.textContent = '', 2000);
   } catch (e) {
     status.textContent = '× 保存失败';
   }
 }
+
+// ── Debounced auto-save ──────────────────────────────────────────────────────
+const AUTOSAVE_DELAY = 1500;
+
+function scheduleAutoSave() {
+  state.noteDirty = true;
+  clearTimeout(state.autoSaveTimer);
+  state.autoSaveTimer = setTimeout(() => saveNote(true), AUTOSAVE_DELAY);
+}
+
+// Save any pending change immediately (before switching note/group)
+async function flushAutoSave() {
+  clearTimeout(state.autoSaveTimer);
+  if (state.noteDirty) await saveNote(true);
+}
+
+// Best-effort save on page exit — fetch may be cut off, so use sendBeacon
+function saveNoteOnExit() {
+  clearTimeout(state.autoSaveTimer);
+  if (!state.noteDirty) return;
+  const url = `${API}/api/notes/${state.notePath}?group=${encodeURIComponent(state.group)}`;
+  const blob = new Blob(
+    [JSON.stringify({ content: dom.mdEditor.value, mode: 'append' })],
+    { type: 'application/json' }
+  );
+  navigator.sendBeacon(url, blob);
+}
+
+window.addEventListener('beforeunload', saveNoteOnExit);
 
 // ── MD view modes ────────────────────────────────────────────────────────────
 dom.mdViewMode.addEventListener('change', () => {
@@ -809,6 +869,7 @@ dom.mdViewMode.addEventListener('change', () => {
 
 // Live preview update in split mode
 dom.mdEditor.addEventListener('input', () => {
+  scheduleAutoSave();   // first, so a preview-render error can't block saving
   if (dom.mdViewMode.value !== 'edit') {
     renderMarkdownToPreview(dom.mdEditor.value);
   }
@@ -1054,7 +1115,8 @@ $('#btn-zoom-out').addEventListener('click', () => {
 });
 
 // ── Group switching ──────────────────────────────────────────────────────────
-document.getElementById('group-selector').addEventListener('change', () => {
+document.getElementById('group-selector').addEventListener('change', async () => {
+  await flushAutoSave();   // save current note before leaving the group
   state.group = document.getElementById('group-selector').value;
   state.chatMessages = [];
   dom.chatMessages.innerHTML = '';

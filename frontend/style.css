@@ -529,3 +529,11 @@ button.active { background: var(--accent); border-color: var(--accent); }
   object-fit: cover;
   display: block;
 }
+
+/* ── KaTeX math ─────────────────────────────────────────────────────────── */
+.katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 2px 0;
+}
+.katex { font-size: 1.05em; }

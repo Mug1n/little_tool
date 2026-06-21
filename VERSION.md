@@ -1,6 +1,12 @@
 # 版本历史
 
-## v0.9.0 (2026-06-21)
+## v0.9.1 (2026-06-21)
+
+### 新增
+- **数学公式渲染（KaTeX）**：`frontend/index.html` 引入 KaTeX 0.16.9 CSS/JS（cdnjs CDN）；`frontend/app.js` 新增 `renderMarkdownWithMath()`，在 `marked.parse` **之前**用占位符（`KXMATH{i}MATHKX`）保护 LaTeX 公式，解析完成后再用 `katex.renderToString` 渲染，避免 marked 把公式中的 `_`/`*`/`\\` 当作 markdown 语法破坏。支持 `$...$`、`$$...$$`、`\(...\)`、`\[...\]` 四种分隔符（行内/块级），渲染失败时降级为 `<code>` 原文。聊天气泡（`renderChatBubbleContent` 的正文与思考过程）与笔记预览（`renderMarkdownToPreview`）两处接入。
+- **公式溢出样式**：`frontend/style.css` 新增 `.katex-display` 横向滚动，避免块级公式撑破窄栏。
+- **笔记防抖自动保存**：`frontend/app.js` 新增 `scheduleAutoSave()`/`flushAutoSave()`/`saveNoteOnExit()` 与 `state.noteDirty`/`state.autoSaveTimer`。编辑器 `input` 事件触发防抖（`AUTOSAVE_DELAY=1500ms`）静默保存，状态栏提示「✓ 已自动保存」。切换笔记（`noteSelector` change）、切换分组（`group-selector` change）、新建笔记（`btn-new-note`）前先 `await flushAutoSave()` 立即落盘当前笔记，避免防抖未触发时丢失刚输入的内容；删除笔记时清除脏标记与定时器，防止挂起的保存把文件重新写回。关闭/刷新页面（`beforeunload`）用 `navigator.sendBeacon` 兜底保存（普通 fetch 在卸载时会被中断）。`saveNote()` 增加 `auto` 参数复用同一保存逻辑并清除脏标记，`loadNote()` 载入后重置脏标记。
+- **笔记备份数量上限**：`backend/main.py` 新增 `_prune_note_backups()` 与 `MAX_NOTE_BACKUPS=10`，`write_note` 每次生成 `.bak` 后按 mtime 仅保留该笔记最近 10 份备份，删除更旧的。避免自动保存开启后 `backup/` 无限膨胀（按笔记前缀 glob，不影响其他笔记的备份）。
 
 ### 新增
 - **题目→知识点语义连边（图谱"联想能力"落地）**：`backend/graph.py` 新增 `link_problems_llm(group, batch_size=12)`，在**完整合并图谱**上分批把"题目 + 全局知识点名清单"交给 LLM，由其判断每道题考察哪些知识点，重建 `tests`（考试题）/`uses`（作业/例题）边。取代此前的同文档名字匹配——原方案下试卷文档只产题目不产知识点，导致 305 个题目节点全部成为孤岛（0 条边）。密码学组实测：289/305 题连上、Top20 全为真考点（LFSR、ElGamal、抗碰撞…），一次性约 18.6 万 token。
