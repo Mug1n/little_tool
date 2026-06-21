@@ -12,6 +12,10 @@ logger = logging.getLogger(__name__)
 _engine = None
 
 OCR_DPI = 200
+# Cap rendered output so huge scanned pages (some declare a 5000+pt MediaBox at the
+# scan's native pixel size) don't blow past Pillow's DecompressionBomb limit
+# (~178 MP) and silently fail OCR. 40 MP is ample for text recognition.
+OCR_MAX_PIXELS = 40_000_000
 
 
 def _get_engine():
@@ -36,7 +40,14 @@ def _ocr_image(image_bytes: bytes) -> str:
 def _render_page(fitz_doc, page_index: int, dpi: int = OCR_DPI) -> bytes:
     """Render a single PDF page to PNG bytes."""
     page = fitz_doc[page_index]
-    mat = fitz.Matrix(dpi / 72, dpi / 72)
+    scale = dpi / 72
+    # Clamp scale so the output stays under OCR_MAX_PIXELS (avoids Pillow's bomb guard
+    # on pages with an oversized MediaBox; downscaling also speeds OCR).
+    rect = page.rect
+    pixels = (rect.width * scale) * (rect.height * scale)
+    if pixels > OCR_MAX_PIXELS:
+        scale *= (OCR_MAX_PIXELS / pixels) ** 0.5
+    mat = fitz.Matrix(scale, scale)
     pix = page.get_pixmap(matrix=mat)
     return pix.tobytes("png")
 

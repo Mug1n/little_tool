@@ -1,5 +1,11 @@
 # 版本历史
 
+## v0.9.3 (2026-06-21)
+
+### 修复
+- **超大尺寸扫描件 OCR 静默失败 → 图谱为空**：部分扫描 PDF 的 MediaBox 异常巨大（如 5100×7002 pt，等于扫描图原始像素数当作点数），`backend/ocr.py` `_render_page` 原固定按 `OCR_DPI=200`（scale=200/72≈2.78）渲染，单页达 1.4 万×1.9 万≈2.76 亿像素，超出 Pillow `DecompressionBombError` 上限（约 1.79 亿像素）抛异常；该异常被 `ocr_pdf` 的 `try/except` 吞掉，三页全部退化为空字符串缓存进 `{doc_id}_ocr.json`，下游图谱抽取拿到空文本，既不生成 `{doc_id}_graph.json` 也无任何节点。新增 `OCR_MAX_PIXELS=40_000_000`，`_render_page` 渲染前按页面尺寸夹紧 scale（`scale *= (OCR_MAX_PIXELS/pixels)**0.5`），使输出像素不超上限——既绕开炸弹保护又顺带降采样加速 OCR。已上传的此类文档可在「图谱修复」面板重建以重新 OCR + 抽取。
+- **图谱修复未清 OCR 缓存导致修不好**：`backend/main.py` `/api/graph/rebuild` 原只删 `{doc_id}_graph.json`，但 `ocr_pdf` 命中 `{doc_id}_ocr.json` 缓存就直接返回——此前 OCR 失败的文档残留空 `_ocr.json`，重建时仍读到空文本，永远修不出图谱。改为重建前一并删除 `_ocr.json`/`_text.json`，强制重新渲染 + OCR。
+
 ## v0.9.2 (2026-06-21)
 
 ### 修复

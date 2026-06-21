@@ -530,10 +530,13 @@ async def api_graph_rebuild(request: Request, group: str = Query(DEFAULT_GROUP))
                 yield _sse({"doc_id": doc_id, "step": "error", "error": "PDF file missing"})
                 continue
 
-            # Delete old graph cache
-            cache_path = dirs["index"] / f"{doc_id}_graph.json"
-            if cache_path.exists():
-                cache_path.unlink()
+            # Delete old caches so re-extraction is fresh. Drop the OCR/text caches too:
+            # a doc that failed OCR before keeps a poisoned empty {doc_id}_ocr.json, and
+            # ocr_pdf would re-read it instead of re-rendering.
+            for stale in (f"{doc_id}_graph.json", f"{doc_id}_ocr.json", f"{doc_id}_text.json"):
+                p = dirs["index"] / stale
+                if p.exists():
+                    p.unlink()
 
             yield _sse({"doc_id": doc_id, "filename": info["filename"], "step": "extracting"})
 
